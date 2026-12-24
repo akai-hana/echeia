@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Thin Zig binding for Echeia.
+//!
+//! The C library is compiled into this module by `build.zig`; consumers only
+//! need to import `echeia` and link libc.
+
+const std = @import("std");
+
+pub const c = @import("echeia_c");
+
+pub const Engine = c.ech;
+pub const Backend = c.ech_backend;
+pub const Capabilities = c.ech_capabilities;
+pub const Config = c.ech_config;
+pub const Vec3 = c.ech_vec3;
+pub const Listener = c.ech_listener;
+pub const Pcm = c.ech_pcm;
+pub const PlayDesc = c.ech_play_desc;
+pub const Voice = c.ech_voice;
+pub const VoiceUpdate = c.ech_voice_update;
+
+pub const backend_none: Backend = c.ECH_BACKEND_NONE;
+pub const backend_auto: Backend = c.ECH_BACKEND_AUTO;
+pub const backend_pipewire: Backend = c.ECH_BACKEND_PIPEWIRE;
+pub const backend_alsa: Backend = c.ECH_BACKEND_ALSA;
+pub const backend_wasapi: Backend = c.ECH_BACKEND_WASAPI;
+pub const backend_coreaudio: Backend = c.ECH_BACKEND_COREAUDIO;
+pub const backend_offline: Backend = c.ECH_BACKEND_OFFLINE;
+
+pub const update_position: u32 = c.ECH_UPDATE_POSITION;
+pub const update_gain: u32 = c.ECH_UPDATE_GAIN;
+pub const update_pitch: u32 = c.ECH_UPDATE_PITCH;
+
+pub const ok: c_int = c.ECH_OK;
+pub const err_invalid: c_int = c.ECH_ERR_INVALID;
+pub const err_full: c_int = c.ECH_ERR_FULL;
+pub const err_unsupported: c_int = c.ECH_ERR_UNSUPPORTED;
+
+pub const version_major: u32 = c.ECH_VERSION_MAJOR;
+pub const version_minor: u32 = c.ECH_VERSION_MINOR;
+pub const version_patch: u32 = c.ECH_VERSION_PATCH;
+pub const version_string: []const u8 = c.ECH_VERSION_STRING;
+
+pub fn defaultConfig() Config {
+    return c.ech_config_default();
+}
+
+pub fn defaultPlayDesc() PlayDesc {
+    return c.ech_play_desc_default();
+}
+
+/// Create and start an engine. `null` uses the C defaults. Returns null for
+/// invalid/uncompiled explicit backends or allocation failure.
+pub fn create(config: ?*const Config) ?*Engine {
+    const raw: [*c]const Config = if (config) |ptr| ptr else null;
+    return c.ech_create(raw);
+}
+
+pub fn destroy(engine: *Engine) void {
+    c.ech_destroy(engine);
+}
+
+/// Immutable capabilities; valid until `destroy`.
+pub fn capabilities(engine: *const Engine) *const Capabilities {
+    return @ptrCast(c.ech_capabilities_get(engine));
+}
+
+/// Monotonic nanosecond clock shared with all Echeia timestamps.
+pub fn nowNs() u64 {
+    return c.ech_now_ns();
+}
+
+/// Publish the latest listener snapshot from the producer thread.
+pub fn setListener(engine: *Engine, listener: *const Listener) void {
+    c.ech_set_listener(engine, listener);
+}
+
+pub fn setMasterGain(engine: *Engine, gain: f32) void {
+    c.ech_set_master_gain(engine, gain);
+}
+
+pub fn masterGain(engine: *const Engine) f32 {
+    return c.ech_master_gain(engine);
+}
+
+pub fn play(engine: *Engine, desc: *const PlayDesc, timestamp_ns: u64) Voice {
+    return c.ech_play(engine, desc, timestamp_ns);
+}
+
+pub fn stop(engine: *Engine, voice: Voice) c_int {
+    return c.ech_stop(engine, voice);
+}
+
+pub fn stopAll(engine: *Engine) c_int {
+    return c.ech_stop_all(engine);
+}
+
+pub fn updateVoice(engine: *Engine, voice: Voice, update: *const VoiceUpdate) c_int {
+    return c.ech_update_voice(engine, voice, update);
+}
+
+pub fn droppedCommands(engine: *const Engine) u64 {
+    return c.ech_dropped_commands(engine);
+}
+
+/// Render interleaved stereo frames into `out` (out.len must be even and
+/// nonzero). Never allocates.
+pub fn offlineRender(engine: *Engine, out: []f32, period_start_ns: u64) c_int {
+    if (out.len < 2 or (out.len & 1) != 0) return c.ECH_ERR_INVALID;
+    const frames = out.len / 2;
+    if (frames > std.math.maxInt(u32)) return c.ECH_ERR_INVALID;
+    return c.ech_offline_render(engine, out.ptr, @intCast(frames), period_start_ns);
+}
+
+/// Null-terminated C diagnostic string to a slice; null becomes "".
+pub fn cString(text: [*c]const u8) []const u8 {
+    if (text == null) return "";
+    return std.mem.span(@as([*:0]const u8, @ptrCast(text)));
+}

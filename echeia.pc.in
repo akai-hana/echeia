@@ -1,0 +1,10 @@
+prefix=@ECHEIA_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@ECHEIA_PC_LIBDIR@
+includedir=@ECHEIA_PC_INCLUDEDIR@
+
+Name: echeia
+Description: Decoupled low-latency real-time audio engine for applications
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lecheia @ECHEIA_PC_LIBS@
+Cflags: -I${includedir}
