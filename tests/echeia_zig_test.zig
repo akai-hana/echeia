@@ -15,9 +15,9 @@ fn makeOffline(comptime max_voices: u32) !*echeia.Engine {
 
 test "version constants and defaults mirror echeia.h" {
     try std.testing.expectEqual(@as(u32, 0), echeia.version_major);
-    try std.testing.expectEqual(@as(u32, 1), echeia.version_minor);
+    try std.testing.expectEqual(@as(u32, 2), echeia.version_minor);
     try std.testing.expectEqual(@as(u32, 0), echeia.version_patch);
-    try std.testing.expectEqualStrings("0.1.0", echeia.version_string);
+    try std.testing.expectEqualStrings("0.2.0", echeia.version_string);
 
     try std.testing.expectEqual(@as(echeia.Backend, 0), echeia.backend_none);
     try std.testing.expectEqual(@as(echeia.Backend, 1), echeia.backend_auto);
@@ -47,6 +47,90 @@ test "version constants and defaults mirror echeia.h" {
     try expectNear(desc.max_distance, 64.0, 1e-6);
     try std.testing.expectEqual(@as(u8, 1), desc.spatial);
     try std.testing.expectEqual(@as(u8, 128), desc.priority);
+}
+
+test "offline render rejects empty, odd, and null-backed slices" {
+    const engine = try makeOffline(2);
+    defer echeia.destroy(engine);
+
+    var out = std.mem.zeroes([8]f32);
+    try std.testing.expectEqual(echeia.err_invalid, echeia.offlineRender(engine, out[0..0], 0));
+    try std.testing.expectEqual(echeia.err_invalid, echeia.offlineRender(engine, out[0..1], 0));
+    try std.testing.expectEqual(echeia.err_invalid, echeia.offlineRender(engine, out[0..3], 0));
+    try std.testing.expectEqual(echeia.ok, echeia.offlineRender(engine, out[0..2], 0));
+}
+
+test "NONE backend is a healthy silent handle with validated no-ops" {
+    var cfg = echeia.defaultConfig();
+    cfg.backend = echeia.backend_none;
+    const engine = echeia.create(&cfg) orelse return error.UnexpectedNull;
+    defer echeia.destroy(engine);
+
+    const caps = echeia.capabilities(engine);
+    try std.testing.expectEqual(echeia.backend_none, caps.backend);
+    try std.testing.expectEqualStrings("none", echeia.cString(caps.backend_name));
+    try std.testing.expect(caps.unavailable_reason != null);
+    try std.testing.expectEqual(@as(u32, 48000), caps.sample_rate);
+    try std.testing.expectEqual(@as(u32, 256), caps.buffer_frames);
+    try std.testing.expect(echeia.backendError(engine) == null);
+    try std.testing.expectEqual(@as(u64, 0), echeia.droppedCommands(engine));
+    try std.testing.expectEqual(@as(u64, 0), echeia.droppedVoices(engine));
+
+    const sample = [_]f32{1.0};
+    var pcm: echeia.Pcm = .{};
+    pcm.samples = &sample;
+    pcm.frame_count = 1;
+    pcm.sample_rate = 48000;
+    pcm.channels = 1;
+    var desc = echeia.defaultPlayDesc();
+    desc.pcm = &pcm;
+    try std.testing.expectEqual(@as(echeia.Voice, 0), echeia.play(engine, &desc, 0));
+    try std.testing.expectEqual(echeia.ok, echeia.stop(engine, 1));
+    try std.testing.expectEqual(echeia.err_invalid, echeia.stop(engine, 0));
+    try std.testing.expectEqual(echeia.ok, echeia.stopAll(engine));
+    var upd = std.mem.zeroes(echeia.VoiceUpdate);
+    upd.flags = echeia.update_gain;
+    upd.gain = 0.5;
+    try std.testing.expectEqual(echeia.ok, echeia.updateVoice(engine, 1, &upd));
+    try std.testing.expectEqual(echeia.err_invalid, echeia.updateVoice(engine, 0, &upd));
+
+    var out = std.mem.zeroes([8]f32);
+    try std.testing.expectEqual(echeia.err_unsupported, echeia.offlineRender(engine, out[0..], 0));
+    try std.testing.expectEqualStrings("", echeia.cString(null));
+}
+
+test "invalid configs fail create and voice-table drops are observable" {
+    try std.testing.expect(echeia.create(&std.mem.zeroes(echeia.Config)) == null);
+
+    const engine = try makeOffline(1);
+    defer echeia.destroy(engine);
+
+    const ones = [_]f32{ 1.0, 1.0 };
+    var pcm: echeia.Pcm = .{};
+    pcm.samples = &ones;
+    pcm.frame_count = 2;
+    pcm.sample_rate = 48000;
+    pcm.channels = 1;
+    pcm.looped = 1;
+
+    var out = std.mem.zeroes([16 * 2]f32);
+    var high = echeia.defaultPlayDesc();
+    high.pcm = &pcm;
+    high.spatial = 0;
+    high.priority = 200;
+    try std.testing.expect(echeia.play(engine, &high, 0) != 0);
+    try std.testing.expectEqual(echeia.ok, echeia.offlineRender(engine, out[0..], 1_000_000));
+
+    var low = echeia.defaultPlayDesc();
+    low.pcm = &pcm;
+    low.spatial = 0;
+    low.priority = 10;
+    try std.testing.expect(echeia.play(engine, &low, 0) != 0);
+    try std.testing.expectEqual(@as(u64, 0), echeia.droppedVoices(engine));
+    try std.testing.expectEqual(echeia.ok, echeia.offlineRender(engine, out[0..2], 2_000_000));
+    try std.testing.expectEqual(@as(u64, 1), echeia.droppedVoices(engine));
+    try std.testing.expectEqual(@as(u64, 0), echeia.droppedCommands(engine));
+    try std.testing.expect(echeia.backendError(engine) == null);
 }
 
 test "offline engine renders an immediate mono impulse and reports capabilities" {

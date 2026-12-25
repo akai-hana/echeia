@@ -3,10 +3,12 @@
  * Linux ALSA backend.
  *
  * ALSA is opened non-blocking with an exact interleaved F32LE stereo stream.
- * The dedicated playback thread waits for a full period with snd_pcm_wait(),
- * anchors the period using the device delay, renders exactly one period with
- * ech_core_render(), and writes it out (handling partial writes and
- * underruns). All buffers are preallocated in alsa_start().
+ * The dedicated playback thread polls the ALSA descriptors together with a
+ * self-pipe wake descriptor (for bounded stop latency), anchors the period
+ * using the device delay, renders one period with ech_core_render(), and
+ * writes it out (handling partial writes and underruns). It requests
+ * best-effort SCHED_FIFO priority and reports unrecoverable runtime errors to
+ * ech_backend_error(). All buffers are preallocated in alsa_start().
  */
 #if !defined(__linux__) || !defined(ECHEIA_HAS_ALSA)
 typedef int ech_alsa_unused_translation_unit;
@@ -20,11 +22,15 @@ typedef int ech_alsa_unused_translation_unit;
 
 #include <alsa/asoundlib.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct ech_alsa_state {
     ech *engine;
@@ -35,22 +41,104 @@ typedef struct ech_alsa_state {
     float *period_buffer;
     snd_pcm_uframes_t frames;
     uint32_t rate;
+    int wake_pipe[2];
 } ech_alsa_state;
+
+static const char *alsa_error_name(void) { return "alsa"; }
+
+static void alsa_report_code(ech_alsa_state *st, const char *context,
+                             int code) {
+    char message[ECH_REASON_CAPACITY];
+    snprintf(message, sizeof(message), "alsa: %s: %s", context,
+             snd_strerror(code));
+    ech_backend_report_error(st->engine, message);
+}
+
+static void alsa_report_text(ech_alsa_state *st, const char *message) {
+    char full[ECH_REASON_CAPACITY];
+    snprintf(full, sizeof(full), "%s: %s", alsa_error_name(), message);
+    ech_backend_report_error(st->engine, full);
+}
+
+static void alsa_close_wake(ech_alsa_state *st) {
+    for (int i = 0; i < 2; ++i) {
+        if (st->wake_pipe[i] >= 0) {
+            close(st->wake_pipe[i]);
+            st->wake_pipe[i] = -1;
+        }
+    }
+}
+
+static void alsa_drain_wake(ech_alsa_state *st) {
+    char scratch[32];
+    while (read(st->wake_pipe[0], scratch, sizeof(scratch)) > 0) {
+    }
+}
+
+/* Poll ALSA descriptors plus the stop wake pipe. Returns 1 when stop was
+ * requested, 0 on ready/timeout/EINTR, or a negative errno on error. */
+static int alsa_wait_ready(ech_alsa_state *st, int timeout_ms) {
+    if (atomic_load_explicit(&st->stop, memory_order_acquire)) return 1;
+    int count = snd_pcm_poll_descriptors_count(st->pcm);
+    if (count < 1 || count > 7) {
+        const int rc = snd_pcm_wait(st->pcm, timeout_ms);
+        if (atomic_load_explicit(&st->stop, memory_order_acquire)) return 1;
+        if (rc < 0 && rc != -EAGAIN && rc != -EINTR) return rc;
+        return 0;
+    }
+    struct pollfd fds[8];
+    memset(fds, 0, sizeof(fds));
+    count = snd_pcm_poll_descriptors(st->pcm, fds, (unsigned int)count);
+    if (count < 0) return count;
+    if (count > 7) return 0;
+    const int wake_index = count;
+    fds[wake_index].fd = st->wake_pipe[0];
+    fds[wake_index].events = POLLIN;
+    int ready;
+    do {
+        ready = poll(fds, (nfds_t)(count + 1), timeout_ms);
+    } while (ready < 0 && errno == EINTR &&
+             !atomic_load_explicit(&st->stop, memory_order_acquire));
+    if (atomic_load_explicit(&st->stop, memory_order_acquire)) return 1;
+    if (ready < 0) return -errno;
+    if (ready == 0) return 0;
+    if (fds[wake_index].revents & POLLIN) {
+        alsa_drain_wake(st);
+        return 1;
+    }
+    unsigned short revents = 0;
+    const int prc = snd_pcm_poll_descriptors_revents(
+        st->pcm, fds, (unsigned int)count, &revents);
+    if (prc < 0) return prc;
+    if (revents & (POLLERR | POLLNVAL | POLLHUP)) return -EIO;
+    return 0;
+}
 
 static void *alsa_thread_main(void *arg) {
     ech_alsa_state *st = (ech_alsa_state *)arg;
     snd_pcm_t *pcm = st->pcm;
 
+    struct sched_param sched;
+    memset(&sched, 0, sizeof(sched));
+    sched.sched_priority = 70;
+    (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sched);
+
     while (!atomic_load_explicit(&st->stop, memory_order_acquire)) {
         snd_pcm_sframes_t avail = snd_pcm_avail_update(pcm);
         if (avail < 0) {
-            if (snd_pcm_recover(pcm, (int)avail, 1) < 0) break;
+            if (snd_pcm_recover(pcm, (int)avail, 1) < 0) {
+                alsa_report_code(st, "unrecoverable playback error", (int)avail);
+                break;
+            }
             continue;
         }
         if ((snd_pcm_uframes_t)avail < st->frames) {
-            int ready = snd_pcm_wait(pcm, 100);
-            if (ready < 0 && ready != -EAGAIN && ready != -EINTR) {
-                if (snd_pcm_recover(pcm, ready, 1) < 0) break;
+            int wait_rc = alsa_wait_ready(st, 100);
+            if (wait_rc > 0) break;
+            if (wait_rc < 0 &&
+                snd_pcm_recover(pcm, wait_rc, 1) < 0) {
+                alsa_report_code(st, "unrecoverable wait error", wait_rc);
+                break;
             }
             continue;
         }
@@ -58,12 +146,18 @@ static void *alsa_thread_main(void *arg) {
         uint64_t anchor = ech_now_ns();
         snd_pcm_sframes_t delay = 0;
         if (snd_pcm_delay(pcm, &delay) == 0 && delay > 0) {
-            anchor += (uint64_t)delay * 1000000000ull / st->rate;
+            const uint64_t max_frames =
+                ((uint64_t)st->rate * ECH_PW_MAX_AHEAD_NS) / 1000000000ull;
+            uint64_t d = (uint64_t)delay;
+            if (d > max_frames) d = max_frames;
+            anchor += d * 1000000000ull / st->rate;
         }
 
-        ech_core_render(st->engine, st->period_buffer, st->frames, anchor);
+        ech_core_render(st->engine, st->period_buffer, (uint32_t)st->frames,
+                        anchor);
 
         snd_pcm_uframes_t offset = 0;
+        int stopped = 0;
         while (offset < st->frames &&
                !atomic_load_explicit(&st->stop, memory_order_acquire)) {
             snd_pcm_sframes_t written = snd_pcm_writei(
@@ -71,20 +165,37 @@ static void *alsa_thread_main(void *arg) {
                 st->frames - offset);
             if (written < 0) {
                 if (written == -EAGAIN || written == -EINTR) {
-                    (void)snd_pcm_wait(pcm, 100);
+                    const int wait_rc = alsa_wait_ready(st, 100);
+                    if (wait_rc > 0) {
+                        stopped = 1;
+                        break;
+                    }
+                    if (wait_rc < 0 &&
+                        snd_pcm_recover(pcm, wait_rc, 1) < 0) {
+                        alsa_report_code(st, "unrecoverable wait error",
+                                         wait_rc);
+                        return NULL;
+                    }
                     continue;
                 }
                 if (snd_pcm_recover(pcm, (int)written, 1) < 0) {
+                    alsa_report_code(st, "unrecoverable write error",
+                                     (int)written);
                     return NULL;
                 }
                 continue;
             }
             if (written == 0) {
-                (void)snd_pcm_wait(pcm, 100);
+                const int wait_rc = alsa_wait_ready(st, 100);
+                if (wait_rc > 0) {
+                    stopped = 1;
+                    break;
+                }
                 continue;
             }
             offset += (snd_pcm_uframes_t)written;
         }
+        if (stopped) break;
     }
     return NULL;
 }
@@ -96,6 +207,8 @@ static int alsa_start(ech *engine, char *err, size_t err_cap) {
         return -1;
     }
     st->engine = engine;
+    st->wake_pipe[0] = -1;
+    st->wake_pipe[1] = -1;
     atomic_init(&st->stop, 0);
 
     const char *device = engine->config.device && engine->config.device[0]
@@ -181,7 +294,10 @@ static int alsa_start(ech *engine, char *err, size_t err_cap) {
             params, &actual_period, &verify_dir);
     }
     if (rc >= 0 &&
-        (actual_period == 0 || actual_period > (snd_pcm_uframes_t)UINT32_MAX)) {
+        (actual_period == 0 ||
+         actual_period > (snd_pcm_uframes_t)UINT32_MAX ||
+         actual_period > (snd_pcm_uframes_t)ECH_MAX_RENDER_FRAMES ||
+         actual_period > (snd_pcm_uframes_t)(SIZE_MAX / (2u * sizeof(float))))) {
         rc = -EINVAL;
     }
     snd_pcm_hw_params_free(params);
@@ -219,8 +335,35 @@ static int alsa_start(ech *engine, char *err, size_t err_cap) {
         return -1;
     }
 
-    engine->caps.sample_rate = actual_rate;
-    engine->caps.buffer_frames = (uint32_t)actual_period;
+    if (pipe(st->wake_pipe) != 0) {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "alsa: cannot create wake pipe: %s",
+                     strerror(errno));
+        }
+        snd_pcm_close(st->pcm);
+        free(st->period_buffer);
+        free(st);
+        return -1;
+    }
+    int pipe_ok = 1;
+    for (int i = 0; i < 2; ++i) {
+        const int flags = fcntl(st->wake_pipe[i], F_GETFL, 0);
+        if (flags < 0 ||
+            fcntl(st->wake_pipe[i], F_SETFL, flags | O_NONBLOCK) != 0) {
+            pipe_ok = 0;
+        }
+    }
+    if (!pipe_ok) {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "alsa: cannot configure wake pipe: %s",
+                     strerror(errno));
+        }
+        alsa_close_wake(st);
+        snd_pcm_close(st->pcm);
+        free(st->period_buffer);
+        free(st);
+        return -1;
+    }
 
     rc = pthread_create(&st->thread, NULL, alsa_thread_main, st);
     if (rc != 0) {
@@ -228,12 +371,15 @@ static int alsa_start(ech *engine, char *err, size_t err_cap) {
             snprintf(err, err_cap, "alsa: cannot start playback thread: %s",
                      strerror(rc));
         }
+        alsa_close_wake(st);
         snd_pcm_close(st->pcm);
         free(st->period_buffer);
         free(st);
         return -1;
     }
     st->thread_started = 1;
+    engine->caps.sample_rate = actual_rate;
+    engine->caps.buffer_frames = (uint32_t)actual_period;
     engine->backend = st;
     return 0;
 }
@@ -243,9 +389,14 @@ static void alsa_stop(ech *engine) {
     if (!st) return;
     engine->backend = NULL;
     atomic_store_explicit(&st->stop, 1, memory_order_release);
+    if (st->wake_pipe[1] >= 0) {
+        const char byte = 1;
+        (void)write(st->wake_pipe[1], &byte, 1);
+    }
     if (st->thread_started) {
         pthread_join(st->thread, NULL);
     }
+    alsa_close_wake(st);
     if (st->pcm) {
         snd_pcm_drop(st->pcm);
         snd_pcm_close(st->pcm);

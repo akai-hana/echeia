@@ -1,8 +1,26 @@
+# Build outputs
 /build/
+/build-*/
+/cmake-build-*/
 /zig-out/
-/.zig-cache/
 /zig-cache/
+/.zig-cache/
+compile_commands.json
+CMakeUserPresets.json
+
+# Compiled artifacts
 *.o
 *.obj
 *.a
 *.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Editor, OS, and tool state
+*.swp
+*.swo
+*~
+.DS_Store
+.opencode/

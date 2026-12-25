@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 prefix=@ECHEIA_PC_PREFIX@
 exec_prefix=${prefix}
 libdir=@ECHEIA_PC_LIBDIR@
@@ -6,5 +7,7 @@ includedir=@ECHEIA_PC_INCLUDEDIR@
 Name: echeia
 Description: Decoupled low-latency real-time audio engine for applications
 Version: @PROJECT_VERSION@
-Libs: -L${libdir} -lecheia @ECHEIA_PC_LIBS@
+Requires.private: @ECHEIA_PC_REQUIRES_PRIVATE_STRING@
+Libs: -L${libdir} -lecheia
+Libs.private: @ECHEIA_PC_LIBS_PRIVATE@
 Cflags: -I${includedir}

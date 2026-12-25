@@ -24,10 +24,31 @@ typedef int ech_pipewire_unused_translation_unit;
 #include <spa/param/param.h>
 #include <spa/pod/builder.h>
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* libpipewire's global init/deinit is reference-counted process-wide so
+ * multiple engines can start/stop without racing pw_init/pw_deinit. */
+static pthread_mutex_t ech_pw_global_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned ech_pw_global_refs;
+
+static void ech_pw_global_acquire(void) {
+    pthread_mutex_lock(&ech_pw_global_mutex);
+    if (ech_pw_global_refs == 0) pw_init(NULL, NULL);
+    ++ech_pw_global_refs;
+    pthread_mutex_unlock(&ech_pw_global_mutex);
+}
+
+static void ech_pw_global_release(void) {
+    pthread_mutex_lock(&ech_pw_global_mutex);
+    if (ech_pw_global_refs > 0 && --ech_pw_global_refs == 0) {
+        pw_deinit();
+    }
+    pthread_mutex_unlock(&ech_pw_global_mutex);
+}
 
 typedef struct ech_pipewire_state {
     ech *engine;
@@ -38,20 +59,56 @@ typedef struct ech_pipewire_state {
     struct spa_hook stream_listener;
 
     _Atomic int stopping;
+    _Atomic int failed;
+    _Atomic int active; /* success committed: report runtime errors to engine */
     int ready;
-    int failed;
     char error[ECH_REASON_CAPACITY];
 
     uint32_t frames;
     uint32_t rate;
 } ech_pipewire_state;
 
+static void pw_sanitize_node_name(const char *app, char *out, size_t cap) {
+    if (!cap) return;
+    size_t n = 0;
+    if (app) {
+        for (const unsigned char *p = (const unsigned char *)app;
+             *p && n + 1 < cap; ++p) {
+            unsigned char c = *p;
+            int safe = (c >= 'a' && c <= 'z') ||
+                       (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') ||
+                       c == '-' || c == '_' || c == '.';
+            if (!safe) c = '_';
+            if (n == 0 && c == '.') c = '_';
+            out[n++] = (char)c;
+        }
+    }
+    if (n == 0) {
+        const char fallback[] = "echeia";
+        size_t i = 0;
+        while (i + 1 < cap && fallback[i]) {
+            out[i] = fallback[i];
+            ++i;
+        }
+        n = i;
+    }
+    out[n] = '\0';
+}
+
 static void pw_set_error(ech_pipewire_state *st, const char *message) {
-    if (st->failed) return;
-    st->failed = 1;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &st->failed, &expected, 1, memory_order_acq_rel,
+            memory_order_acquire)) {
+        return;
+    }
     st->ready = 0;
     snprintf(st->error, sizeof(st->error), "%s",
              message ? message : "pipewire: stream error");
+    if (atomic_load_explicit(&st->active, memory_order_acquire)) {
+        ech_backend_report_error(st->engine, st->error);
+    }
     if (st->loop) pw_thread_loop_signal(st->loop, false);
 }
 
@@ -63,7 +120,7 @@ static void pw_on_state_changed(void *data, enum pw_stream_state old_state,
     switch (state) {
     case PW_STREAM_STATE_PAUSED:
     case PW_STREAM_STATE_STREAMING:
-        if (!st->failed) {
+        if (!atomic_load_explicit(&st->failed, memory_order_acquire)) {
             st->ready = 1;
             if (st->loop) pw_thread_loop_signal(st->loop, false);
         }
@@ -84,6 +141,7 @@ static void pw_on_state_changed(void *data, enum pw_stream_state old_state,
 static void pw_on_process(void *userdata) {
     ech_pipewire_state *st = (ech_pipewire_state *)userdata;
     if (atomic_load_explicit(&st->stopping, memory_order_acquire)) return;
+    if (atomic_load_explicit(&st->failed, memory_order_acquire)) return;
 
     struct pw_buffer *buffer = pw_stream_dequeue_buffer(st->stream);
     if (!buffer) return;
@@ -97,6 +155,9 @@ static void pw_on_process(void *userdata) {
     struct spa_data *data = &spa_buf->datas[0];
     const uint64_t stride = (uint64_t)sizeof(float) * 2u;
     uint32_t max_frames = (uint32_t)(data->maxsize / stride);
+    if (max_frames > ECH_MAX_RENDER_FRAMES) {
+        max_frames = ECH_MAX_RENDER_FRAMES;
+    }
     uint32_t requested = 0;
     if (buffer->requested > 0) {
         requested = buffer->requested > (uint64_t)UINT32_MAX
@@ -109,21 +170,18 @@ static void pw_on_process(void *userdata) {
     if (requested > max_frames) requested = max_frames;
 
     if (requested > 0) {
-        uint64_t anchor_ns = ech_now_ns();
+        uint64_t anchor_ns = pw_stream_get_nsec(st->stream);
+        if (anchor_ns == 0) anchor_ns = ech_now_ns();
         struct pw_time time_info;
         memset(&time_info, 0, sizeof(time_info));
-        if (pw_stream_get_time_n(st->stream, &time_info, sizeof(time_info)) == 0 &&
-            time_info.rate.denom > 0 && time_info.rate.num > 0) {
-            double scale = 1e9 * (double)time_info.rate.num /
-                           (double)time_info.rate.denom;
-            uint64_t extra_frames = 0;
-            if (time_info.delay > 0) {
-                extra_frames += (uint64_t)time_info.delay;
-            }
-            extra_frames += time_info.queued;
-            if (extra_frames > 0 && extra_frames < 1000000u) {
-                anchor_ns += (uint64_t)((double)extra_frames * scale);
-            }
+        if (pw_stream_get_time_n(st->stream, &time_info, sizeof(time_info)) ==
+            0) {
+            int ok = 0;
+            const uint64_t computed = ech_pw_anchor_ns(
+                anchor_ns, time_info.now, time_info.delay,
+                time_info.rate.num, time_info.rate.denom, time_info.queued,
+                time_info.buffered, st->rate, &ok);
+            if (ok) anchor_ns = computed;
         }
 
         float *out = (float *)data->data;
@@ -142,7 +200,10 @@ static void pw_on_process(void *userdata) {
         buffer->size = 0;
     }
 
-    pw_stream_queue_buffer(st->stream, buffer);
+    if (pw_stream_queue_buffer(st->stream, buffer) != 0) {
+        ech_backend_report_error(st->engine,
+                                 "pipewire: pw_stream_queue_buffer failed");
+    }
 }
 
 static const struct pw_stream_events ech_pw_stream_events = {
@@ -174,7 +235,7 @@ static void pw_cleanup(ech_pipewire_state *st) {
         pw_thread_loop_destroy(st->loop);
         st->loop = NULL;
     }
-    pw_deinit();
+    ech_pw_global_release();
     free(st);
 }
 
@@ -188,17 +249,21 @@ static int pw_start(ech *engine, char *err, size_t err_cap) {
     st->frames = engine->caps.buffer_frames;
     st->rate = engine->caps.sample_rate;
     atomic_init(&st->stopping, 0);
+    atomic_init(&st->failed, 0);
+    atomic_init(&st->active, 0);
 
     const char *app = engine->config.app_name ? engine->config.app_name
                                              : "echeia";
+    char node_name[128];
+    pw_sanitize_node_name(app, node_name, sizeof(node_name));
 
-    pw_init(NULL, NULL);
+    ech_pw_global_acquire();
     st->loop = pw_thread_loop_new("echeia", NULL);
     if (!st->loop) {
         if (err && err_cap) {
             snprintf(err, err_cap, "pipewire: pw_thread_loop_new failed");
         }
-        pw_deinit();
+        ech_pw_global_release();
         free(st);
         return -1;
     }
@@ -207,7 +272,7 @@ static int pw_start(ech *engine, char *err, size_t err_cap) {
             snprintf(err, err_cap, "pipewire: pw_thread_loop_start failed");
         }
         pw_thread_loop_destroy(st->loop);
-        pw_deinit();
+        ech_pw_global_release();
         free(st);
         return -1;
     }
@@ -234,7 +299,7 @@ static int pw_start(ech *engine, char *err, size_t err_cap) {
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Playback",
         PW_KEY_MEDIA_ROLE, "Game",
-        PW_KEY_NODE_NAME, app,
+        PW_KEY_NODE_NAME, node_name,
         PW_KEY_NODE_LATENCY, latency,
         NULL);
     if (!props) {
@@ -245,7 +310,7 @@ static int pw_start(ech *engine, char *err, size_t err_cap) {
         pw_properties_set(props, PW_KEY_TARGET_OBJECT, engine->config.device);
     }
 
-    st->stream = pw_stream_new(st->core, app, props);
+    st->stream = pw_stream_new(st->core, node_name, props);
     if (!st->stream) {
         /* props ownership transfers even on failure. */
         pw_set_error(st, "pipewire: pw_stream_new failed");
@@ -286,11 +351,16 @@ static int pw_start(ech *engine, char *err, size_t err_cap) {
         goto done;
     }
 
-    for (int attempt = 0; attempt < 10 && !st->failed && !st->ready; ++attempt) {
+    for (int attempt = 0;
+         attempt < 10 &&
+         !atomic_load_explicit(&st->failed, memory_order_acquire) &&
+         !st->ready;
+         ++attempt) {
         pw_thread_loop_timed_wait(st->loop, 1);
     }
-    if (!st->ready) {
-        if (!st->failed) {
+    if (!st->ready ||
+        atomic_load_explicit(&st->failed, memory_order_acquire)) {
+        if (!atomic_load_explicit(&st->failed, memory_order_acquire)) {
             pw_set_error(st, "pipewire: timed out waiting for stream state");
         }
         goto done;
@@ -321,10 +391,11 @@ done:
         }
         pw_thread_loop_destroy(st->loop);
         st->loop = NULL;
-        pw_deinit();
+        ech_pw_global_release();
         free(st);
         return -1;
     }
+    atomic_store_explicit(&st->active, 1, memory_order_release);
     pw_thread_loop_unlock(st->loop);
     engine->backend = st;
     return 0;

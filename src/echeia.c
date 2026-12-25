@@ -18,8 +18,10 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <malloc.h>
 #elif defined(__APPLE__)
 #include <mach/mach_time.h>
+#include <pthread.h>
 #include <time.h>
 #else
 #include <time.h>
@@ -29,27 +31,50 @@
 /* Monotonic clock                                                           */
 /* ------------------------------------------------------------------------- */
 
+#ifdef _WIN32
+static INIT_ONCE ech_qpc_once = INIT_ONCE_STATIC_INIT;
+static uint64_t ech_qpc_freq;
+
+static BOOL CALLBACK ech_qpc_init(PINIT_ONCE once, PVOID param,
+                                  PVOID *context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    LARGE_INTEGER freq;
+    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+        ech_qpc_freq = (uint64_t)freq.QuadPart;
+    }
+    return TRUE;
+}
+#elif defined(__APPLE__)
+static pthread_once_t ech_mach_once = PTHREAD_ONCE_INIT;
+static mach_timebase_info_data_t ech_mach_info;
+
+static void ech_mach_init(void) {
+    if (mach_timebase_info(&ech_mach_info) != KERN_SUCCESS) {
+        ech_mach_info.numer = 0;
+        ech_mach_info.denom = 0;
+    }
+}
+#endif
+
 uint64_t ech_now_ns(void) {
 #ifdef _WIN32
-    LARGE_INTEGER freq_li;
+    InitOnceExecuteOnce(&ech_qpc_once, ech_qpc_init, NULL, NULL);
+    const uint64_t f = ech_qpc_freq;
+    if (f == 0) return 0;
     LARGE_INTEGER counter_li;
-    if (!QueryPerformanceFrequency(&freq_li) || freq_li.QuadPart <= 0) {
-        return 0;
-    }
-    QueryPerformanceCounter(&counter_li);
-    const uint64_t f = (uint64_t)freq_li.QuadPart;
+    if (!QueryPerformanceCounter(&counter_li)) return 0;
     const uint64_t c = (uint64_t)counter_li.QuadPart;
     const uint64_t sec = c / f;
     const uint64_t rem = c % f;
     return sec * 1000000000ull + (rem * 1000000000ull) / f;
 #elif defined(__APPLE__)
-    mach_timebase_info_data_t info;
-    if (mach_timebase_info(&info) != KERN_SUCCESS || info.denom == 0) {
-        return 0;
-    }
+    pthread_once(&ech_mach_once, ech_mach_init);
+    const uint64_t numer = (uint64_t)ech_mach_info.numer;
+    const uint64_t denom = (uint64_t)ech_mach_info.denom;
+    if (denom == 0) return 0;
     const uint64_t ticks = (uint64_t)mach_absolute_time();
-    const uint64_t numer = (uint64_t)info.numer;
-    const uint64_t denom = (uint64_t)info.denom;
     if (numer == denom) return ticks;
     return (ticks / denom) * numer + ((ticks % denom) * numer) / denom;
 #else
@@ -87,18 +112,18 @@ uint64_t ech_timestamp_frame_offset(int64_t delta_ns, uint32_t sample_rate) {
 /* ------------------------------------------------------------------------- */
 
 static void *ech_alloc_aligned(size_t size, size_t alignment) {
-#ifdef _MSC_VER
+#if defined(_WIN32)
     return _aligned_malloc(size, alignment);
 #else
     if (size == 0) size = 1;
-    const size_t mask = alignment - 1u;
-    const size_t rounded = (size + mask) & ~mask;
-    return aligned_alloc(alignment, rounded);
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, alignment, size) != 0) return NULL;
+    return ptr;
 #endif
 }
 
 static void ech_free_aligned(void *ptr) {
-#ifdef _MSC_VER
+#if defined(_WIN32)
     _aligned_free(ptr);
 #else
     free(ptr);
@@ -225,17 +250,30 @@ static int cross_normalized(ech_vec3 a, ech_vec3 b, ech_vec3 *out) {
     return 1;
 }
 
-int ech_listener_sanitize(const ech_listener *input,
-                          const ech_listener *last_valid,
-                          ech_listener *out) {
+static int orthogonalize_unit(ech_vec3 forward, ech_vec3 candidate,
+                              ech_vec3 *out) {
+    const double dot = (double)forward.x * (double)candidate.x +
+                       (double)forward.y * (double)candidate.y +
+                       (double)forward.z * (double)candidate.z;
+    ech_vec3 projected;
+    projected.x = (float)((double)candidate.x - dot * (double)forward.x);
+    projected.y = (float)((double)candidate.y - dot * (double)forward.y);
+    projected.z = (float)((double)candidate.z - dot * (double)forward.z);
+    return normalize_vec3(projected, out);
+}
+
+void ech_listener_sanitize(const ech_listener *input,
+                           const ech_listener *last_valid,
+                           ech_listener *out) {
+    if (!out) return;
     ech_listener def;
     ech_listener_default(&def);
     const ech_listener *last = last_valid ? last_valid : &def;
     ech_listener res = *last;
 
     if (!input) {
-        if (out) *out = res;
-        return 1;
+        *out = res;
+        return;
     }
 
     if (isfinite(input->position.x)) res.position.x = input->position.x;
@@ -243,39 +281,47 @@ int ech_listener_sanitize(const ech_listener *input,
     if (isfinite(input->position.z)) res.position.z = input->position.z;
 
     ech_vec3 forward;
-    ech_vec3 up;
     if (normalize_vec3(input->forward, &forward)) {
         res.forward = forward;
-    } else {
-        res.forward = last->forward;
+    } else if (!normalize_vec3(last->forward, &res.forward)) {
+        res.forward = def.forward;
     }
-    if (normalize_vec3(input->up, &up)) {
-        res.up = up;
-    } else {
-        res.up = last->up;
+
+    ech_vec3 up_input;
+    if (!normalize_vec3(input->up, &up_input)) {
+        if (!normalize_vec3(last->up, &up_input)) {
+            up_input = def.up;
+        }
     }
+    ech_vec3 up;
+    if (!orthogonalize_unit(res.forward, up_input, &up)) {
+        if (!normalize_vec3(last->up, &up_input) ||
+            !orthogonalize_unit(res.forward, up_input, &up)) {
+            res.forward = def.forward;
+            res.up = def.up;
+            *out = res;
+            return;
+        }
+    }
+    res.up = up;
 
     ech_vec3 right;
     if (!cross_normalized(res.forward, res.up, &right)) {
         res.forward = def.forward;
         res.up = def.up;
     }
-    if (out) *out = res;
-    return 1;
+    *out = res;
 }
 
 ech_listener_basis ech_compute_listener_basis(const ech_listener *listener) {
     ech_listener def;
     ech_listener_default(&def);
     ech_listener sanitized;
-    if (listener) {
-        ech_listener_sanitize(listener, &def, &sanitized);
-    } else {
-        sanitized = def;
-    }
+    ech_listener_sanitize(listener, &def, &sanitized);
     ech_vec3 right;
     if (!cross_normalized(sanitized.forward, sanitized.up, &right)) {
-        sanitized = def;
+        sanitized.forward = def.forward;
+        sanitized.up = def.up;
         (void)cross_normalized(sanitized.forward, sanitized.up, &right);
     }
     ech_listener_basis basis;
@@ -476,21 +522,62 @@ static void append_reason_text(char *buf, size_t cap, size_t *len,
     buf[*len] = '\0';
 }
 
-static void record_unavailable(ech *engine, const char *reason) {
+static void copy_text(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) src = "";
+    const size_t n = strlen(src);
+    const size_t copy = n < cap - 1u ? n : cap - 1u;
+    memcpy(dst, src, copy);
+    dst[copy] = '\0';
+}
+
+void ech_backend_report_error(ech *engine, const char *message) {
+    if (!engine) return;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &engine->error_publishing, &expected, 1, memory_order_acq_rel,
+            memory_order_acquire)) {
+        return;
+    }
+    copy_text(engine->error, sizeof(engine->error),
+              message && message[0] ? message : "audio backend failure");
+    atomic_store_explicit(&engine->error_published, 1, memory_order_release);
+}
+
+const char *ech_backend_error(const ech *engine) {
+    if (!engine) return NULL;
+    if (atomic_load_explicit(&engine->error_published, memory_order_acquire) ==
+        0) {
+        return NULL;
+    }
+    return engine->error;
+}
+
+void ech_record_unavailable(ech *engine, const char *reason) {
+    if (!engine) return;
     engine->caps.backend = ECH_BACKEND_NONE;
     engine->caps.backend_name = "none";
+    engine->caps.sample_rate = engine->config.sample_rate;
+    engine->caps.buffer_frames = engine->config.buffer_frames;
+    engine->caps.max_voices = engine->config.max_voices;
     engine->resolved_backend = ECH_BACKEND_NONE;
     engine->ops = NULL;
     engine->backend = NULL;
-    snprintf(engine->reason, sizeof(engine->reason), "%s",
-             reason ? reason : "audio backend unavailable");
+    copy_text(engine->reason, sizeof(engine->reason),
+              reason ? reason : "audio backend unavailable");
     engine->caps.unavailable_reason = engine->reason;
 }
 
-static int try_start_backend(ech *engine, ech_backend backend,
-                             const ech_backend_ops *ops, char *err,
-                             size_t err_cap) {
-    err[0] = '\0';
+int ech_try_start_backend(ech *engine, ech_backend backend,
+                          const ech_backend_ops *ops, char *err,
+                          size_t err_cap) {
+    if (!engine || !ops || !ops->start) return -1;
+    if (err && err_cap) err[0] = '\0';
+    const ech_capabilities saved_caps = engine->caps;
+    const ech_backend_ops *saved_ops = engine->ops;
+    void *saved_backend = engine->backend;
+    const ech_backend saved_resolved = engine->resolved_backend;
+
     engine->ops = ops;
     engine->backend = NULL;
     engine->resolved_backend = backend;
@@ -499,8 +586,10 @@ static int try_start_backend(ech *engine, ech_backend backend,
     engine->caps.unavailable_reason = NULL;
     const int rc = ops->start(engine, err, err_cap);
     if (rc != 0) {
-        engine->ops = NULL;
-        engine->backend = NULL;
+        engine->caps = saved_caps;
+        engine->ops = saved_ops;
+        engine->backend = saved_backend;
+        engine->resolved_backend = saved_resolved;
         return rc;
     }
     engine->caps.backend = backend;
@@ -545,16 +634,19 @@ ech *ech_create(const ech_config *config) {
     engine->last_listener = default_listener;
     ech_listener_tb_init(&engine->listener_tb, &default_listener);
     atomic_init(&engine->master_gain, 1.0f);
+    atomic_init(&engine->error_publishing, 0);
+    atomic_init(&engine->error_published, 0);
     for (uint32_t i = 0; i < engine->voice_count; ++i) {
         engine->voices[i].state = ECH_VOICE_FREE;
     }
     engine->next_voice_id = 0;
     engine->start_order = 0;
-    engine->dropped_voices_internal = 0;
+    atomic_init(&engine->dropped_voices_internal, 0);
     engine->resolved_backend = ECH_BACKEND_NONE;
 
     if (cfg.backend == ECH_BACKEND_NONE) {
-        record_unavailable(engine, "none: audio backend disabled by configuration");
+        ech_record_unavailable(
+            engine, "none: audio backend disabled by configuration");
         return engine;
     }
 
@@ -562,7 +654,8 @@ ech *ech_create(const ech_config *config) {
         ech_auto_candidate candidates[4];
         const size_t count = auto_candidates(candidates, 4);
         if (count == 0) {
-            record_unavailable(engine, "auto: no audio backend available");
+            ech_record_unavailable(engine, "auto: no audio backend available");
+            ech_backend_report_error(engine, engine->reason);
             return engine;
         }
         char failures[ECH_REASON_CAPACITY];
@@ -571,8 +664,10 @@ ech *ech_create(const ech_config *config) {
         int any_failure = 0;
         for (size_t i = 0; i < count; ++i) {
             char err[ECH_REASON_CAPACITY];
-            if (try_start_backend(engine, candidates[i].backend,
-                                  candidates[i].ops, err, sizeof(err)) == 0) {
+            err[0] = '\0';
+            if (ech_try_start_backend(engine, candidates[i].backend,
+                                      candidates[i].ops, err,
+                                      sizeof(err)) == 0) {
                 engine->reason[0] = '\0';
                 engine->caps.unavailable_reason = NULL;
                 return engine;
@@ -599,7 +694,8 @@ ech *ech_create(const ech_config *config) {
             append_reason_text(reason, sizeof(reason), &reason_len, failures);
             append_reason_text(reason, sizeof(reason), &reason_len, ")");
         }
-        record_unavailable(engine, reason);
+        ech_record_unavailable(engine, reason);
+        ech_backend_report_error(engine, engine->reason);
         return engine;
     }
 
@@ -611,9 +707,12 @@ ech *ech_create(const ech_config *config) {
         return NULL;
     }
     char err[ECH_REASON_CAPACITY];
-    if (try_start_backend(engine, cfg.backend, ops, err, sizeof(err)) != 0) {
-        record_unavailable(engine,
-                           err[0] ? err : "backend initialization failed");
+    err[0] = '\0';
+    if (ech_try_start_backend(engine, cfg.backend, ops, err, sizeof(err)) !=
+        0) {
+        ech_record_unavailable(
+            engine, err[0] ? err : "backend initialization failed");
+        ech_backend_report_error(engine, engine->reason);
         return engine;
     }
     engine->reason[0] = '\0';
@@ -654,12 +753,7 @@ void ech_set_listener(ech *engine, const ech_listener *listener) {
 
 void ech_set_master_gain(ech *engine, float gain) {
     if (!engine) return;
-    if (isnan(gain)) gain = 1.0f;
-    if (!(gain > 0.0f)) {
-        gain = 0.0f;
-    } else if (gain > ECH_MAX_GAIN) {
-        gain = ECH_MAX_GAIN;
-    }
+    gain = ech_sanitize_master_gain(gain);
     atomic_store_explicit(&engine->master_gain, gain, memory_order_relaxed);
 }
 
@@ -675,10 +769,15 @@ static float sanitize_position_component(float value) {
 ech_voice ech_play(ech *engine, const ech_play_desc *desc,
                    uint64_t timestamp_ns) {
     if (!engine || !desc || !desc->pcm) return 0;
+    if (atomic_load_explicit(&engine->error_published, memory_order_acquire)) {
+        return 0;
+    }
     if (engine->caps.backend == ECH_BACKEND_NONE || !engine->ops) return 0;
 
     const ech_pcm *src = desc->pcm;
-    if (!src->samples || src->frame_count == 0 || src->sample_rate == 0) {
+    if (!src->samples || src->frame_count == 0) return 0;
+    if (src->sample_rate < ECH_MIN_SAMPLE_RATE ||
+        src->sample_rate > ECH_MAX_SAMPLE_RATE) {
         return 0;
     }
     if (src->channels != 1 && src->channels != 2) return 0;
@@ -743,6 +842,7 @@ ech_voice ech_play(ech *engine, const ech_play_desc *desc,
 
 int ech_stop(ech *engine, ech_voice voice) {
     if (!engine || voice == 0) return ECH_ERR_INVALID;
+    if (engine->caps.backend == ECH_BACKEND_NONE) return ECH_OK;
     ech_command cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = ECH_CMD_STOP;
@@ -752,6 +852,7 @@ int ech_stop(ech *engine, ech_voice voice) {
 
 int ech_stop_all(ech *engine) {
     if (!engine) return ECH_ERR_INVALID;
+    if (engine->caps.backend == ECH_BACKEND_NONE) return ECH_OK;
     ech_command cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = ECH_CMD_STOP_ALL;
@@ -788,6 +889,7 @@ int ech_update_voice(ech *engine, ech_voice voice,
     }
     sanitized.flags = flags;
     if (flags == 0) return ECH_OK;
+    if (engine->caps.backend == ECH_BACKEND_NONE) return ECH_OK;
 
     ech_command cmd;
     memset(&cmd, 0, sizeof(cmd));
@@ -799,6 +901,12 @@ int ech_update_voice(ech *engine, ech_voice voice,
 
 uint64_t ech_dropped_commands(const ech *engine) {
     return engine ? ech_cmd_ring_dropped(&engine->ring) : 0;
+}
+
+uint64_t ech_dropped_voices(const ech *engine) {
+    if (!engine) return 0;
+    return atomic_load_explicit(&engine->dropped_voices_internal,
+                                memory_order_relaxed);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -841,13 +949,20 @@ static uint32_t stop_fade_frames_for(uint32_t sample_rate) {
     return (uint32_t)frames;
 }
 
+static float smooth_frames_for(uint32_t sample_rate) {
+    const double frames = (double)sample_rate * ECH_CONTROL_SMOOTH_SECONDS;
+    if (frames < 1.0) return 1.0f;
+    return (float)frames;
+}
+
 static void handle_play(ech *engine, const ech_command *cmd, uint32_t frames,
                         uint64_t anchor_ns) {
     const ech_play_payload *play = &cmd->as.play;
     ech_voice_slot *slot = ech_voice_table_acquire(
         engine->voices, engine->voice_count, (uint32_t)play->priority);
     if (!slot) {
-        engine->dropped_voices_internal++;
+        atomic_fetch_add_explicit(&engine->dropped_voices_internal, 1,
+                                  memory_order_relaxed);
         return;
     }
 
@@ -862,8 +977,10 @@ static void handle_play(ech *engine, const ech_command *cmd, uint32_t frames,
     slot->cursor = 0.0;
     slot->gain_current = play->gain;
     slot->gain_target = play->gain;
+    slot->gain_step = 0.0f;
     slot->pitch_current = play->pitch;
     slot->pitch_target = play->pitch;
+    slot->pitch_step = 0.0f;
     slot->step_src = ((double)slot->pcm.sample_rate /
                       (double)engine->caps.sample_rate) *
                      (double)slot->pitch_current;
@@ -923,17 +1040,28 @@ static void handle_stop_all(ech *engine) {
 
 static void handle_update(ech *engine, const ech_command *cmd) {
     const ech_voice_update *update = &cmd->as.update;
+    const float frames = smooth_frames_for(engine->caps.sample_rate);
     for (uint32_t i = 0; i < engine->voice_count; ++i) {
         ech_voice_slot *slot = &engine->voices[i];
         if (slot->state == ECH_VOICE_FREE || slot->id != cmd->voice) continue;
         if (update->flags & ECH_UPDATE_POSITION) {
             slot->position = update->position;
         }
-        if (update->flags & ECH_UPDATE_GAIN) {
+        if (update->flags & ECH_UPDATE_GAIN &&
+            update->gain != slot->gain_target) {
             slot->gain_target = update->gain;
+            slot->gain_step =
+                (float)(((double)slot->gain_target -
+                         (double)slot->gain_current) /
+                        (double)frames);
         }
-        if (update->flags & ECH_UPDATE_PITCH) {
+        if (update->flags & ECH_UPDATE_PITCH &&
+            update->pitch != slot->pitch_target) {
             slot->pitch_target = update->pitch;
+            slot->pitch_step =
+                (float)(((double)slot->pitch_target -
+                         (double)slot->pitch_current) /
+                        (double)frames);
         }
         return;
     }
@@ -941,10 +1069,11 @@ static void handle_update(ech *engine, const ech_command *cmd) {
 
 void ech_core_render(ech *engine, float *out, uint32_t frames,
                      uint64_t anchor_ns) {
-    if (!engine || !out || frames == 0) return;
+    if (!engine || !out) return;
 
     ech_command cmd;
-    while (ech_cmd_ring_pop(&engine->ring, &cmd)) {
+    for (uint32_t budget = 0; budget < ECH_CMD_DRAIN_BUDGET; ++budget) {
+        if (!ech_cmd_ring_pop(&engine->ring, &cmd)) break;
         switch ((ech_cmd_type)cmd.type) {
         case ECH_CMD_PLAY:
             handle_play(engine, &cmd, frames, anchor_ns);
@@ -962,12 +1091,13 @@ void ech_core_render(ech *engine, float *out, uint32_t frames,
             break;
         }
     }
+    if (frames == 0) return;
 
     ech_listener listener;
     ech_listener_tb_read(&engine->listener_tb, &listener);
     const ech_listener_basis basis = ech_compute_listener_basis(&listener);
-    const float master_gain =
-        atomic_load_explicit(&engine->master_gain, memory_order_relaxed);
+    const float master_gain = ech_sanitize_master_gain(
+        atomic_load_explicit(&engine->master_gain, memory_order_relaxed));
 
     memset(out, 0, (size_t)frames * 2u * sizeof(float));
 

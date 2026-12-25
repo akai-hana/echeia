@@ -41,6 +41,7 @@ extern void *__real_malloc(size_t size);
 extern void *__real_calloc(size_t count, size_t size);
 extern void *__real_realloc(void *ptr, size_t size);
 extern void __real_free(void *ptr);
+extern int __real_posix_memalign(void **memptr, size_t alignment, size_t size);
 static _Atomic int g_alloc_guard_active;
 static _Atomic uint64_t g_alloc_guard_calls;
 void *__wrap_malloc(size_t size) {
@@ -58,6 +59,10 @@ void *__wrap_realloc(void *ptr, size_t size) {
 void __wrap_free(void *ptr) {
     if (atomic_load(&g_alloc_guard_active)) atomic_fetch_add(&g_alloc_guard_calls, 1);
     __real_free(ptr);
+}
+int __wrap_posix_memalign(void **memptr, size_t alignment, size_t size) {
+    if (atomic_load(&g_alloc_guard_active)) atomic_fetch_add(&g_alloc_guard_calls, 1);
+    return __real_posix_memalign(memptr, alignment, size);
 }
 static void alloc_guard_begin(void) {
     atomic_store(&g_alloc_guard_calls, 0);
@@ -358,6 +363,46 @@ static void test_listener_sanitize_basis(void) {
     rot.forward.z = 0.0f;
     basis = ech_compute_listener_basis(&rot);
     CHECK_NEAR(basis.right.z, 1.0f, 1e-6);
+
+    /* Non-orthogonal up is projected orthogonal to forward and normalized. */
+    ech_listener tilted;
+    ech_listener_default(&tilted);
+    tilted.forward.x = 0.0f;
+    tilted.forward.y = 0.0f;
+    tilted.forward.z = -1.0f;
+    tilted.up.x = 0.0f;
+    tilted.up.y = 1.0f;
+    tilted.up.z = 1.0f;
+    basis = ech_compute_listener_basis(&tilted);
+    CHECK_NEAR(basis.forward.z, -1.0f, 1e-6);
+    CHECK_NEAR(basis.up.y, 1.0f, 1e-6);
+    CHECK_NEAR(basis.up.z, 0.0f, 1e-6);
+    CHECK_NEAR(basis.right.x, 1.0f, 1e-6);
+
+    /* Non-finite position components keep the last valid coordinates. */
+    ech_listener pos_input;
+    ech_listener_default(&pos_input);
+    pos_input.position.x = NAN;
+    pos_input.position.y = 2.5f;
+    pos_input.position.z = INFINITY;
+    ech_listener pos_last;
+    ech_listener_default(&pos_last);
+    pos_last.position.x = 1.0f;
+    pos_last.position.y = -1.0f;
+    pos_last.position.z = 3.0f;
+    ech_listener_sanitize(&pos_input, &pos_last, &out);
+    CHECK_NEAR(out.position.x, 1.0f, 1e-6);
+    CHECK_NEAR(out.position.y, 2.5f, 1e-6);
+    CHECK_NEAR(out.position.z, 3.0f, 1e-6);
+    CHECK_NEAR(out.forward.z, -1.0f, 1e-6);
+    const double up_len2 = (double)out.up.x * out.up.x +
+                           (double)out.up.y * out.up.y +
+                           (double)out.up.z * out.up.z;
+    const double dot_fu = (double)out.forward.x * out.up.x +
+                          (double)out.forward.y * out.up.y +
+                          (double)out.forward.z * out.up.z;
+    CHECK_NEAR(up_len2, 1.0, 1e-5);
+    CHECK_NEAR(dot_fu, 0.0, 1e-5);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -482,7 +527,25 @@ static void test_lifecycle_and_config(void) {
         CHECK(ech_play(none, &desc, 0) == 0);
         float out[4] = { 0 };
         CHECK(ech_offline_render(none, out, 2, 0) == ECH_ERR_UNSUPPORTED);
-        ech_stop(none, 1);
+        CHECK(ech_backend_error(none) == NULL);
+        CHECK(ech_dropped_voices(none) == 0);
+        CHECK(ech_stop(none, 1) == ECH_OK);
+        CHECK(ech_stop_all(none) == ECH_OK);
+        ech_voice_update nupd;
+        memset(&nupd, 0, sizeof(nupd));
+        nupd.flags = ECH_UPDATE_GAIN | ECH_UPDATE_PITCH;
+        nupd.gain = 0.5f;
+        nupd.pitch = 2.0f;
+        CHECK(ech_update_voice(none, 1, &nupd) == ECH_OK);
+        CHECK(ech_update_voice(none, 1, &nupd) == ECH_OK);
+        ech_stop(none, 0);
+        CHECK(ech_stop(none, 0) == ECH_ERR_INVALID);
+        CHECK(ech_stop_all(none) == ECH_OK);
+        CHECK(ech_update_voice(none, 0, &nupd) == ECH_ERR_INVALID);
+        CHECK(ech_play(none, &desc, 0) == 0);
+        CHECK(atomic_load_explicit(&none->ring.head, memory_order_acquire) == 0);
+        CHECK(atomic_load_explicit(&none->ring.tail, memory_order_acquire) == 0);
+        CHECK(ech_dropped_commands(none) == 0);
         ech_destroy(none);
     }
 
@@ -545,7 +608,11 @@ static void test_lifecycle_and_config(void) {
         CHECK(ech_master_gain(e) == 1.0f);
         ech_set_master_gain(e, -5.0f);
         CHECK(ech_master_gain(e) == 0.0f);
+        ech_set_master_gain(e, -INFINITY);
+        CHECK(ech_master_gain(e) == 0.0f);
         ech_set_master_gain(e, 100.0f);
+        CHECK(ech_master_gain(e) == 8.0f);
+        ech_set_master_gain(e, INFINITY);
         CHECK(ech_master_gain(e) == 8.0f);
         ech_set_master_gain(e, 2.5f);
         CHECK(ech_master_gain(e) == 2.5f);
@@ -640,7 +707,10 @@ static void test_offline_timing(void) {
     if (n) {
         float small[2] = { 0 };
         CHECK(ech_offline_render(n, NULL, 1, 0) == ECH_ERR_INVALID);
+        CHECK(ech_offline_render(n, NULL, 0, 0) == ECH_ERR_INVALID);
         CHECK(ech_offline_render(n, small, 0, 0) == ECH_OK);
+        CHECK(ech_offline_render(n, small, ECH_MAX_RENDER_FRAMES + 1u,
+                                 0) == ECH_ERR_INVALID);
         ech_destroy(n);
     }
 }
@@ -669,6 +739,7 @@ static void test_offline_commands_and_stealing(void) {
     CHECK(v3 != 0 && v3 != v1 && v3 != v2);
     CHECK(ech_offline_render(e, out, 4, 0) == ECH_OK);
     CHECK(e->dropped_voices_internal == 1);
+    CHECK(ech_dropped_voices(e) == 1);
 
     /* Higher priority steals lowest priority (v1, priority 10). */
     desc.priority = 30;
@@ -834,6 +905,26 @@ static void test_mixer_resampling_and_loops(void) {
     bad.sample_rate = 0;
     bdesc = plain_desc(&bad);
     CHECK(ech_play(e, &bdesc, 0) == 0);
+    bad = pcm;
+    bad.sample_rate = 7999;
+    bdesc = plain_desc(&bad);
+    CHECK(ech_play(e, &bdesc, 0) == 0);
+    bad = pcm;
+    bad.sample_rate = 192001;
+    bdesc = plain_desc(&bad);
+    CHECK(ech_play(e, &bdesc, 0) == 0);
+    bad = pcm;
+    bad.channels = 0;
+    bdesc = plain_desc(&bad);
+    CHECK(ech_play(e, &bdesc, 0) == 0);
+    bad = pcm;
+    bad.sample_rate = 192000;
+    bdesc = plain_desc(&bad);
+    ech_voice edge_rate = ech_play(e, &bdesc, 0);
+    CHECK(edge_rate != 0);
+    CHECK(ech_offline_render(e, out, 4, 0) == ECH_OK);
+    ech_stop(e, edge_rate);
+    CHECK(ech_offline_render(e, out, 64, 0) == ECH_OK);
     desc = plain_desc(&pcm);
     desc.pitch = 0.0f;
     CHECK(ech_play(e, &desc, 0) == 0);
@@ -843,6 +934,12 @@ static void test_mixer_resampling_and_loops(void) {
     CHECK(ech_play(e, &desc, 0) == 0);
     desc = plain_desc(&pcm);
     desc.gain = NAN;
+    CHECK(ech_play(e, &desc, 0) == 0);
+    desc = plain_desc(&pcm);
+    desc.gain = INFINITY;
+    CHECK(ech_play(e, &desc, 0) == 0);
+    desc = plain_desc(&pcm);
+    desc.pitch = INFINITY;
     CHECK(ech_play(e, &desc, 0) == 0);
     desc = plain_desc(&pcm);
     desc.gain = -5.0f;
@@ -868,7 +965,7 @@ static void test_gain_smoothing_updates_and_stop(void) {
     CHECK(ech_offline_render(e, out, 16, 0) == ECH_OK);
     CHECK_NEAR(out[0], 1.0f, 1e-6);
 
-    /* Gain update ramps over ~5 ms. */
+    /* Gain update ramps over a fixed 5 ms (240 frames at 48 kHz). */
     ech_voice_update upd;
     memset(&upd, 0, sizeof(upd));
     upd.flags = ECH_UPDATE_GAIN;
@@ -877,9 +974,12 @@ static void test_gain_smoothing_updates_and_stop(void) {
     CHECK(ech_offline_render(e, out, 64, 1000000) == ECH_OK);
     CHECK(out[0] < 1.0f);
     CHECK(out[63 * 2] > 0.25f && out[63 * 2] < 1.0f);
-    CHECK_NEAR(out[63 * 2], 1.0f - 64.0f / 240.0f, 0.02);
-    CHECK(ech_offline_render(e, out, 256, 2000000) == ECH_OK);
-    CHECK_NEAR(out[255 * 2], 0.25f, 0.02);
+    CHECK_NEAR(out[63 * 2], 1.0f - 0.75f * 64.0f / 240.0f, 1e-4);
+    CHECK(ech_offline_render(e, out, 176, 1500000) == ECH_OK);
+    CHECK_NEAR(out[175 * 2], 0.25f, 1e-5);
+    CHECK(e->voices[0].gain_step == 0.0f);
+    CHECK(ech_offline_render(e, out, 64, 2000000) == ECH_OK);
+    CHECK_NEAR(out[63 * 2], 0.25f, 1e-5);
 
     /* Invalid update fields are ignored; unknown id is ignored. */
     memset(&upd, 0, sizeof(upd));
@@ -889,7 +989,7 @@ static void test_gain_smoothing_updates_and_stop(void) {
     CHECK(ech_update_voice(e, 987654321ull, &upd) == ECH_OK);
     CHECK(ech_update_voice(e, v, NULL) == ECH_ERR_INVALID);
 
-    /* Pitch update: impulse at source frame 4 moves to output frame 2 at 2x. */
+    /* Pitch update ramps over the fixed 5 ms and then reaches 2x. */
     ech_stop_all(e);
     CHECK(ech_offline_render(e, out, 128, 0) == ECH_OK);
     const float imp[8] = { 0, 0, 0, 0, 1.0f, 0, 0, 0 };
@@ -905,8 +1005,13 @@ static void test_gain_smoothing_updates_and_stop(void) {
     CHECK(ech_update_voice(e, v2, &upd) == ECH_OK);
     CHECK(ech_offline_render(e, out, 4, 100000) == ECH_OK);
     CHECK_NEAR(out[0], 0.0f, 1e-6);
-    CHECK_NEAR(out[1 * 2], 0.5f, 1e-5);
-    CHECK_NEAR(out[1 * 2 + 1], 0.5f, 1e-5);
+    CHECK(out[1 * 2] < 0.01f);
+    CHECK_NEAR(out[2 * 2], 0.5f, 0.02);
+    CHECK(e->voices[0].pitch_current > 1.0f &&
+          e->voices[0].pitch_current < 2.0f);
+    CHECK(ech_offline_render(e, out, 236, 200000) == ECH_OK);
+    CHECK_NEAR(e->voices[0].pitch_current, 2.0f, 1e-5);
+    CHECK(e->voices[0].pitch_step == 0.0f);
 
     /* Stop fade reaches silence and frees the slot. */
     CHECK(ech_stop(e, v2) == ECH_OK);
@@ -1328,11 +1433,607 @@ static void test_offline_zero_allocation(void) {
     float out[512];
     alloc_guard_begin();
     CHECK(ech_offline_render(e, out, 256, 1000000) == ECH_OK);
+    CHECK(ech_offline_render(e, out, 0, 1250000) == ECH_OK);
     CHECK(ech_stop(e, v) == ECH_OK);
     CHECK(ech_offline_render(e, out, 256, 2000000) == ECH_OK);
     uint64_t calls = alloc_guard_end();
     CHECK(calls == 0);
     ech_destroy(e);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Bounded command draining, zero-frame renders, and fixed-time smoothing    */
+/* ------------------------------------------------------------------------- */
+
+static void test_bounded_drain_and_zero_frame(void) {
+    ech *e = make_offline(2);
+    CHECK(e != NULL);
+    if (!e) return;
+    float out[256];
+
+    const float ones[2] = { 1.0f, 1.0f };
+    ech_pcm pcm = { ones, 2, 48000, 1, 1, 0, 0 };
+    ech_play_desc desc = plain_desc(&pcm);
+    desc.gain = 1.0f;
+
+    /* A zero-frame render still drains up to the bounded command budget. */
+    ech_voice first = ech_play(e, &desc, 0);
+    CHECK(first != 0);
+    CHECK(ech_offline_render(e, out, 0, 1000000) == ECH_OK);
+    CHECK(e->voices[0].id == first);
+    CHECK(e->voices[0].state == ECH_VOICE_PLAYING);
+    CHECK(ech_offline_render(e, out, 8, 1000000) == ECH_OK);
+    CHECK_NEAR(out[0], 1.0f, 1e-6);
+    CHECK_NEAR(out[1], 1.0f, 1e-6);
+    ech_stop_all(e);
+    CHECK(ech_offline_render(e, out, 128, 0) == ECH_OK);
+
+    /* 300 queued plays execute across two renders: 256 then 44 in order. */
+    ech *b = make_offline(2);
+    CHECK(b != NULL);
+    if (b) {
+        const uint32_t count = 300;
+        for (uint32_t i = 0; i < count; ++i) {
+            CHECK(ech_play(b, &desc, 0) == (ech_voice)i + 1ull);
+        }
+        CHECK(atomic_load_explicit(&b->ring.head, memory_order_acquire) ==
+              (uint64_t)count);
+        CHECK(atomic_load_explicit(&b->ring.tail, memory_order_acquire) == 0);
+        CHECK(ech_offline_render(b, out, 0, 0) == ECH_OK);
+        CHECK(atomic_load_explicit(&b->ring.tail, memory_order_acquire) ==
+              (uint64_t)ECH_CMD_DRAIN_BUDGET);
+        CHECK(atomic_load_explicit(&b->ring.head, memory_order_acquire) ==
+              (uint64_t)count);
+        CHECK(ech_dropped_commands(b) == 0);
+        uint64_t ids[2] = { 0, 0 };
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (b->voices[i].state == ECH_VOICE_PLAYING) {
+                ids[i] = b->voices[i].id;
+            }
+        }
+        CHECK(ids[0] + ids[1] == 255ull + 256ull);
+        CHECK(ech_offline_render(b, out, 0, 0) == ECH_OK);
+        CHECK(atomic_load_explicit(&b->ring.head, memory_order_acquire) ==
+              atomic_load_explicit(&b->ring.tail, memory_order_acquire));
+        CHECK(ech_dropped_commands(b) == 0);
+        ids[0] = ids[1] = 0;
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (b->voices[i].state == ECH_VOICE_PLAYING) {
+                ids[i] = b->voices[i].id;
+            }
+        }
+        CHECK(ids[0] + ids[1] == 299ull + 300ull);
+        CHECK(ech_offline_render(b, out, 8, 0) == ECH_OK);
+        CHECK_NEAR(out[0], 1.0f, 1e-6);
+        ech_destroy(b);
+    }
+
+    /* Budget does not drop commands; actual ring overflow still counts. */
+    ech *r = make_offline(1);
+    CHECK(r != NULL);
+    if (r) {
+        for (uint32_t i = 0; i < ECH_CMD_CAPACITY + 5u; ++i) {
+            const int rc = ech_stop_all(r);
+            if (i < ECH_CMD_CAPACITY) CHECK(rc == ECH_OK);
+            else CHECK(rc == ECH_ERR_FULL);
+        }
+        CHECK(ech_dropped_commands(r) == 5);
+        CHECK(ech_offline_render(r, out, 0, 0) == ECH_OK);
+        CHECK(atomic_load_explicit(&r->ring.tail, memory_order_acquire) ==
+              ECH_CMD_DRAIN_BUDGET);
+        CHECK(ech_dropped_commands(r) == 5);
+        ech_destroy(r);
+    }
+    ech_destroy(e);
+}
+
+static void render_timeline(uint32_t block, float *out, uint32_t total) {
+    ech *e = make_offline(2);
+    if (!e) return;
+    float *pcm_samples = (float *)calloc(4096, sizeof(float));
+    if (!pcm_samples) {
+        ech_destroy(e);
+        return;
+    }
+    for (uint32_t i = 0; i < 4096; ++i) {
+        pcm_samples[i] = 0.75f * sinf((float)i * 0.031f) +
+                         0.25f * cosf((float)i * 0.007f);
+    }
+    ech_pcm pcm = { pcm_samples, 4096, 48000, 1, 1, 0, 0 };
+    ech_play_desc desc = ech_play_desc_default();
+    desc.pcm = &pcm;
+    desc.spatial = 1;
+    desc.gain = 0.8f;
+    desc.pitch = 1.0f;
+    desc.position.x = 1.0f;
+    desc.position.y = 0.2f;
+    desc.position.z = -1.0f;
+    desc.min_distance = 1.0f;
+    desc.max_distance = 64.0f;
+
+    ech_voice v = ech_play(e, &desc, 0);
+    float pre[2] = { 0 };
+    if (v != 0) {
+        CHECK(ech_offline_render(e, pre, 1, 0) == ECH_OK);
+        ech_voice_update upd;
+        memset(&upd, 0, sizeof(upd));
+        upd.flags = ECH_UPDATE_POSITION | ECH_UPDATE_GAIN | ECH_UPDATE_PITCH;
+        upd.position.x = -1.0f;
+        upd.position.y = -0.3f;
+        upd.position.z = -1.5f;
+        upd.gain = 0.25f;
+        upd.pitch = 1.75f;
+        CHECK(ech_update_voice(e, v, &upd) == ECH_OK);
+        uint32_t done = 0;
+        while (done < total) {
+            uint32_t n = block;
+            if (n > total - done) n = total - done;
+            CHECK(ech_offline_render(e, out + (size_t)done * 2u, n, 0) ==
+                  ECH_OK);
+            done += n;
+        }
+    }
+    free(pcm_samples);
+    ech_destroy(e);
+}
+
+static void test_fixed_time_block_invariance(void) {
+    const uint32_t total = 1500;
+    float *a = (float *)calloc((size_t)total * 2u, sizeof(float));
+    float *b = (float *)calloc((size_t)total * 2u, sizeof(float));
+    float *c = (float *)calloc((size_t)total * 2u, sizeof(float));
+    CHECK(a && b && c);
+    if (!a || !b || !c) {
+        free(a);
+        free(b);
+        free(c);
+        return;
+    }
+    render_timeline(32, a, total);
+    render_timeline(256, b, total);
+    render_timeline(1024, c, total);
+    float max_ab = 0.0f;
+    float max_ac = 0.0f;
+    for (uint32_t i = 0; i < total * 2u; ++i) {
+        CHECK(isfinite(a[i]) && fabsf(a[i]) <= 1.0f);
+        const float dab = fabsf(a[i] - b[i]);
+        const float dac = fabsf(a[i] - c[i]);
+        if (dab > max_ab) max_ab = dab;
+        if (dac > max_ac) max_ac = dac;
+    }
+    CHECK(max_ab <= 1e-5f);
+    CHECK(max_ac <= 1e-5f);
+    free(a);
+    free(b);
+    free(c);
+}
+
+static void test_listener_stored_sanitized(void) {
+    ech *e = make_offline(1);
+    CHECK(e != NULL);
+    if (!e) return;
+    ech_listener prior;
+    ech_listener_default(&prior);
+    prior.position.x = 4.0f;
+    prior.position.y = 5.0f;
+    prior.position.z = 6.0f;
+    ech_set_listener(e, &prior);
+
+    ech_listener input;
+    ech_listener_default(&input);
+    input.position.x = 2.0f;
+    input.position.y = NAN;
+    input.position.z = -3.0f;
+    input.up.x = 0.5f;
+    input.up.y = 1.0f;
+    input.up.z = 0.5f;
+    ech_set_listener(e, &input);
+
+    ech_listener stored;
+    ech_listener_tb_read(&e->listener_tb, &stored);
+    CHECK_NEAR(stored.position.x, 2.0f, 1e-6);
+    CHECK_NEAR(stored.position.y, 5.0f, 1e-6);
+    CHECK_NEAR(stored.position.z, -3.0f, 1e-6);
+    const double dot = (double)stored.forward.x * stored.up.x +
+                       (double)stored.forward.y * stored.up.y +
+                       (double)stored.forward.z * stored.up.z;
+    const double flen2 = (double)stored.forward.x * stored.forward.x +
+                         (double)stored.forward.y * stored.forward.y +
+                         (double)stored.forward.z * stored.forward.z;
+    const double ulen2 = (double)stored.up.x * stored.up.x +
+                         (double)stored.up.y * stored.up.y +
+                         (double)stored.up.z * stored.up.z;
+    CHECK_NEAR(dot, 0.0, 1e-5);
+    CHECK_NEAR(flen2, 1.0, 1e-5);
+    CHECK_NEAR(ulen2, 1.0, 1e-5);
+    CHECK_NEAR(stored.forward.z, -1.0f, 1e-6);
+    ech_destroy(e);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Portable conversion, WAVE format and PipeWire timing helpers              */
+/* ------------------------------------------------------------------------- */
+
+static void test_conversion_and_wave_format(void) {
+    CHECK(ech_float_to_s16(0.0f) == 0);
+    CHECK(ech_float_to_s16(NAN) == 0);
+    CHECK(ech_float_to_s16(1.0f) == INT16_MAX);
+    CHECK(ech_float_to_s16(-1.0f) == INT16_MIN);
+    CHECK(ech_float_to_s16(2.0f) == INT16_MAX);
+    CHECK(ech_float_to_s16(-2.0f) == INT16_MIN);
+    CHECK(ech_float_to_s16(INFINITY) == INT16_MAX);
+    CHECK(ech_float_to_s16(-INFINITY) == INT16_MIN);
+    CHECK(ech_float_to_s16(0.5f / 32768.0f) == 1);
+    CHECK(ech_float_to_s16(-0.5f / 32768.0f) == -1);
+    CHECK(ech_float_to_s16(1.5f / 32768.0f) == 2);
+    CHECK(ech_float_to_s16(-1.5f / 32768.0f) == -2);
+    CHECK(ech_float_to_s16(1.0f / 32768.0f) == 1);
+    CHECK(ech_float_to_s16(-1.0f / 32768.0f) == -1);
+
+    CHECK(ech_float_to_s32(0.0f) == 0);
+    CHECK(ech_float_to_s32(NAN) == 0);
+    CHECK(ech_float_to_s32(1.0f) == INT32_MAX);
+    CHECK(ech_float_to_s32(-1.0f) == INT32_MIN);
+    CHECK(ech_float_to_s32(2.0f) == INT32_MAX);
+    CHECK(ech_float_to_s32(-2.0f) == INT32_MIN);
+    CHECK(ech_float_to_s32(INFINITY) == INT32_MAX);
+    CHECK(ech_float_to_s32(-INFINITY) == INT32_MIN);
+    CHECK(ech_float_to_s32(0.5f / 2147483648.0f) == 1);
+    CHECK(ech_float_to_s32(-0.5f / 2147483648.0f) == -1);
+
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_IEEE_FLOAT, 32, 0, 0) ==
+          ECH_WAVE_F32);
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_PCM, 16, 0, 0) ==
+          ECH_WAVE_S16);
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_PCM, 32, 0, 0) ==
+          ECH_WAVE_S32);
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_PCM, 24, 0, 0) ==
+          ECH_WAVE_UNKNOWN);
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_IEEE_FLOAT, 16, 0, 0) ==
+          ECH_WAVE_UNKNOWN);
+    CHECK(ech_classify_wave_format(0x1234u, 16, 22, 0) == ECH_WAVE_UNKNOWN);
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 16, 22,
+                                   ECH_WAVE_FORMAT_PCM) == ECH_WAVE_S16);
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 32, 22,
+                                   ECH_WAVE_FORMAT_PCM) == ECH_WAVE_S32);
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 32, 22,
+                                   ECH_WAVE_FORMAT_IEEE_FLOAT) ==
+          ECH_WAVE_F32);
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 16, 21,
+                                   ECH_WAVE_FORMAT_PCM) == ECH_WAVE_UNKNOWN);
+    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 32, 22,
+                                   0x9999u) == ECH_WAVE_UNKNOWN);
+}
+
+static void test_coreaudio_copy_helpers(void) {
+    CHECK(ech_ca_layout_kind(0) == ECH_CA_LAYOUT_NONE);
+    CHECK(ech_ca_layout_kind(1) == ECH_CA_LAYOUT_INTERLEAVED);
+    CHECK(ech_ca_layout_kind(2) == ECH_CA_LAYOUT_PLANAR);
+    CHECK(ech_ca_layout_kind(6) == ECH_CA_LAYOUT_PLANAR);
+
+    CHECK(ech_ca_frame_offset_ns(0, 48000) == 0);
+    CHECK(ech_ca_frame_offset_ns(48000, 48000) == 1000000000ull);
+    CHECK(ech_ca_frame_offset_ns(24000, 48000) == 500000000ull);
+    CHECK(ech_ca_frame_offset_ns(12, 0) == 0);
+
+    const float src[6] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f };
+    float interleaved[10];
+    for (size_t i = 0; i < 10; ++i) interleaved[i] = -99.0f;
+    CHECK(ech_ca_copy_interleaved(src, 3, interleaved, 1, 5) == 3);
+    CHECK(interleaved[0] == -99.0f && interleaved[1] == -99.0f);
+    for (size_t i = 0; i < 6; ++i) {
+        CHECK(interleaved[2 + i] == src[i]);
+    }
+    CHECK(interleaved[8] == -99.0f && interleaved[9] == -99.0f);
+
+    for (size_t i = 0; i < 10; ++i) interleaved[i] = -99.0f;
+    CHECK(ech_ca_copy_interleaved(src, 3, interleaved, 2, 4) == 2);
+    CHECK(interleaved[0] == -99.0f && interleaved[1] == -99.0f &&
+          interleaved[2] == -99.0f && interleaved[3] == -99.0f);
+    CHECK(interleaved[4] == 1.0f && interleaved[5] == 2.0f &&
+          interleaved[6] == 3.0f && interleaved[7] == 4.0f);
+    CHECK(interleaved[8] == -99.0f && interleaved[9] == -99.0f);
+    CHECK(ech_ca_copy_interleaved(src, 3, interleaved, 4, 4) == 0);
+    CHECK(ech_ca_copy_interleaved(NULL, 3, interleaved, 0, 4) == 0);
+    CHECK(ech_ca_copy_interleaved(src, 3, NULL, 0, 4) == 0);
+
+    float planar_l[4] = { -99.0f, -99.0f, -99.0f, -99.0f };
+    float planar_r[4] = { -99.0f, -99.0f, -99.0f, -99.0f };
+    ech_ca_copy_channel(src, 4, planar_l, 0, 1, 3);
+    CHECK(planar_l[0] == -99.0f);
+    CHECK(planar_l[1] == 1.0f && planar_l[2] == 3.0f);
+    CHECK(planar_l[3] == -99.0f);
+    ech_ca_copy_channel(src, 3, planar_r, 1, 0, 4);
+    CHECK(planar_r[0] == 2.0f && planar_r[1] == 4.0f && planar_r[2] == 6.0f);
+    CHECK(planar_r[3] == -99.0f);
+    ech_ca_copy_channel(src, 3, planar_r, 2, 0, 4);
+    CHECK(planar_r[0] == 2.0f && planar_r[3] == -99.0f);
+    ech_ca_copy_channel(src, 3, planar_r, 0, 4, 4);
+    CHECK(planar_r[3] == -99.0f);
+    ech_ca_copy_channel(NULL, 3, planar_r, 0, 0, 4);
+    ech_ca_copy_channel(src, 3, NULL, 0, 0, 4);
+
+    float extra[4] = { 9.0f, 9.0f, 9.0f, 9.0f };
+    ech_ca_zero_channel(extra, 8, 1, 3);
+    CHECK(extra[0] == 9.0f && extra[1] == 0.0f && extra[2] == 0.0f);
+    CHECK(extra[3] == 9.0f);
+    ech_ca_zero_channel(extra, 8, 3, 3);
+    CHECK(extra[0] == 9.0f && extra[1] == 0.0f && extra[2] == 0.0f);
+    ech_ca_zero_channel(NULL, 4, 0, 4);
+
+    CHECK(ech_ca_reported_bytes(0, 8) == 0);
+    CHECK(ech_ca_reported_bytes(5, 8) == 40);
+    CHECK(ech_ca_reported_bytes(7, 4) == 28);
+    CHECK(ech_ca_reported_bytes(10, 0) == UINT32_MAX);
+    CHECK(ech_ca_reported_bytes(UINT32_MAX, 4) == UINT32_MAX);
+}
+
+static void test_pipewire_timing_helpers(void) {
+    CHECK(ech_pw_ticks_to_ns(0, 1, 48000) == 0);
+    CHECK(ech_pw_ticks_to_ns(100, 0, 48000) == 0);
+    CHECK(ech_pw_ticks_to_ns(100, 1, 0) == 0);
+    CHECK(ech_pw_ticks_to_ns(48000, 1, 48000) == 1000000000ull);
+    CHECK(ech_pw_ticks_to_ns(24000, 1, 48000) == 500000000ull);
+    CHECK(ech_pw_ticks_to_ns(1000, 1, 1000) == 1000000000ull);
+    CHECK(ech_pw_ticks_to_ns(UINT64_MAX, 1, 48000) ==
+          ECH_PW_MAX_AHEAD_NS);
+
+    int ok = 0;
+    CHECK(ech_pw_anchor_ns(1000, 1000, 0, 0, 48000, 0, 0, 48000, &ok) ==
+          1000);
+    CHECK(ok == 0);
+    CHECK(ech_pw_anchor_ns(1000, 1000, 0, 1, 48000, 0, 0, 0, &ok) == 1000);
+    CHECK(ok == 0);
+
+    /* No elapsed time, no delay: queued + buffered frames become lead time. */
+    uint64_t anchor = ech_pw_anchor_ns(10000000000ull, 10000000000ll, 0, 1,
+                                       48000, 480, 480, 48000, &ok);
+    CHECK(ok == 1);
+    CHECK(anchor == 10020000000ull);
+
+    /* Delay and elapsed use graph ticks; queued is consumed by elapsed. */
+    anchor = ech_pw_anchor_ns(10000000000ull, 9995000000ll, 72144, 1, 48000,
+                              480, 480, 48000, &ok);
+    CHECK(ok == 1);
+    /* delay = 1.503 s, elapsed = 5 ms -> remaining delay = 1.498 s.
+     * consumed = 240 frames -> queued 240 + buffered 480 = 720 frames =
+     * 15 ms. Total ahead = 1.513 s. */
+    CHECK(anchor == 10000000000ull + 1513000000ull);
+
+    /* Non-1 graph rate: 500 ticks at 1/1000 s per tick = 500 ms. */
+    anchor = ech_pw_anchor_ns(20000000000ull, 20000000000ll, 500, 1, 1000,
+                              0, 0, 48000, &ok);
+    CHECK(ok == 1);
+    CHECK(anchor == 20500000000ull);
+
+    /* Negative delay is ignored and huge frames/delay stay bounded. */
+    anchor = ech_pw_anchor_ns(10000000000ull, 10000000000ll, -50, 1, 48000,
+                              0, 0, 48000, &ok);
+    CHECK(ok == 1);
+    CHECK(anchor == 10000000000ull);
+    anchor = ech_pw_anchor_ns(10000000000ull, 10000000000ll, INT64_MAX, 1,
+                              48000, UINT64_MAX, UINT64_MAX, 48000, &ok);
+    CHECK(ok == 1);
+    CHECK(anchor >= 10000000000ull);
+    CHECK(anchor <= 10000000000ull + 2ull * ECH_PW_MAX_AHEAD_NS);
+
+    /* Elapsed time beyond horizon is clamped; queued/buffered drain. */
+    anchor = ech_pw_anchor_ns(100000000000ull, 0ll, 0, 1, 48000, 480, 480,
+                              48000, &ok);
+    CHECK(ok == 1);
+    CHECK(anchor == 100000000000ull);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Mock backend lifecycle, rollback, and error status                        */
+/* ------------------------------------------------------------------------- */
+
+static int g_mock_start_calls;
+static int g_mock_stop_calls;
+static int g_mock_fail;
+
+static int mock_backend_start(ech *engine, char *err, size_t err_cap) {
+    ++g_mock_start_calls;
+    if (g_mock_fail) {
+        engine->caps.backend = ECH_BACKEND_COREAUDIO;
+        engine->caps.backend_name = "bogus";
+        engine->caps.sample_rate = 12345;
+        engine->caps.buffer_frames = 7;
+        engine->caps.unavailable_reason = "bogus reason";
+        engine->backend = (void *)(uintptr_t)0x1234;
+        if (err && err_cap) snprintf(err, err_cap, "mock failure");
+        return -1;
+    }
+    engine->caps.sample_rate = 96000;
+    engine->caps.buffer_frames = 64;
+    engine->backend = (void *)(uintptr_t)0x5678;
+    return 0;
+}
+
+static void mock_backend_stop(ech *engine) {
+    (void)engine;
+    ++g_mock_stop_calls;
+}
+
+static const ech_backend_ops g_mock_ops = {
+    "mock", mock_backend_start, mock_backend_stop,
+};
+
+static void test_mock_backend_and_errors(void) {
+    ech_config cfg = ech_config_default();
+    cfg.backend = ECH_BACKEND_NONE;
+    cfg.sample_rate = 44100;
+    cfg.buffer_frames = 128;
+    cfg.max_voices = 4;
+    ech *e = ech_create(&cfg);
+    CHECK(e != NULL);
+    if (e) {
+        const ech_capabilities saved = *ech_capabilities_get(e);
+        const char *saved_reason = saved.unavailable_reason;
+        CHECK(ech_backend_error(e) == NULL);
+        char err[64] = "unchanged";
+        g_mock_fail = 1;
+        g_mock_start_calls = 0;
+        g_mock_stop_calls = 0;
+        CHECK(ech_try_start_backend(e, ECH_BACKEND_OFFLINE, &g_mock_ops, err,
+                                    sizeof(err)) == -1);
+        CHECK(g_mock_start_calls == 1);
+        CHECK(strcmp(err, "mock failure") == 0);
+        CHECK(e->caps.backend == ECH_BACKEND_NONE);
+        CHECK(strcmp(e->caps.backend_name, "none") == 0);
+        CHECK(e->caps.sample_rate == 44100);
+        CHECK(e->caps.buffer_frames == 128);
+        CHECK(e->caps.unavailable_reason == saved_reason);
+        CHECK(e->ops == NULL);
+        CHECK(e->backend == NULL);
+        CHECK(e->resolved_backend == ECH_BACKEND_NONE);
+
+        g_mock_fail = 0;
+        err[0] = '\0';
+        CHECK(ech_try_start_backend(e, ECH_BACKEND_OFFLINE, &g_mock_ops, err,
+                                    sizeof(err)) == 0);
+        CHECK(err[0] == '\0');
+        CHECK(e->caps.backend == ECH_BACKEND_OFFLINE);
+        CHECK(strcmp(e->caps.backend_name, "mock") == 0);
+        CHECK(e->caps.sample_rate == 96000);
+        CHECK(e->caps.buffer_frames == 64);
+        CHECK(e->caps.unavailable_reason == NULL);
+        CHECK(e->ops == &g_mock_ops);
+        CHECK(e->backend == (void *)(uintptr_t)0x5678);
+        CHECK(e->resolved_backend == ECH_BACKEND_OFFLINE);
+        ech_destroy(e);
+        CHECK(g_mock_stop_calls == 1);
+    }
+
+    /* Runtime error publication, stability, and play rejection. */
+    ech *r = make_offline(2);
+    CHECK(r != NULL);
+    if (r) {
+        const ech_capabilities before = *ech_capabilities_get(r);
+        CHECK(ech_backend_error(r) == NULL);
+        ech_backend_report_error(r, "offline: simulated runtime failure");
+        const char *first = ech_backend_error(r);
+        CHECK(first != NULL);
+        CHECK(strcmp(first, "offline: simulated runtime failure") == 0);
+        ech_backend_report_error(r, "second failure must not replace");
+        const char *second = ech_backend_error(r);
+        CHECK(second == first);
+        CHECK(strcmp(second, "offline: simulated runtime failure") == 0);
+        const float sample = 1.0f;
+        ech_pcm pcm = { &sample, 1, 48000, 1, 0, 0, 0 };
+        ech_play_desc desc = plain_desc(&pcm);
+        CHECK(ech_play(r, &desc, 0) == 0);
+        const ech_capabilities *after = ech_capabilities_get(r);
+        CHECK(after->backend == before.backend);
+        CHECK(after->backend_name == before.backend_name);
+        CHECK(after->sample_rate == before.sample_rate);
+        CHECK(after->buffer_frames == before.buffer_frames);
+        CHECK(after->max_voices == before.max_voices);
+        ech_destroy(r);
+    }
+
+    /* Long startup/runtime reasons are NUL-terminated and truncated. */
+    ech *n = ech_create(&cfg);
+    CHECK(n != NULL);
+    if (n) {
+        char long_text[700];
+        memset(long_text, 'x', sizeof(long_text) - 1u);
+        long_text[sizeof(long_text) - 1u] = '\0';
+        ech_backend_report_error(n, long_text);
+        const char *text = ech_backend_error(n);
+        CHECK(text != NULL);
+        CHECK(strlen(text) == ECH_REASON_CAPACITY - 1u);
+        ech_destroy(n);
+    }
+
+    ech *none = ech_create(&cfg);
+    CHECK(none != NULL);
+    if (none) {
+        char long_reason[600];
+        memset(long_reason, 'r', sizeof(long_reason) - 1u);
+        long_reason[sizeof(long_reason) - 1u] = '\0';
+        ech_record_unavailable(none, long_reason);
+        CHECK(strlen(none->caps.unavailable_reason) ==
+              ECH_REASON_CAPACITY - 1u);
+        CHECK(none->caps.unavailable_reason[ECH_REASON_CAPACITY - 1u] == '\0');
+        ech_destroy(none);
+    }
+}
+
+typedef struct error_thread_ctx {
+    ech *engine;
+    _Atomic int done;
+} error_thread_ctx;
+
+static TEST_THREAD_RET error_writer_thread(void *arg) {
+    error_thread_ctx *ctx = (error_thread_ctx *)arg;
+    ech_backend_report_error(ctx->engine, "threaded backend failure");
+    atomic_store_explicit(&ctx->done, 1, memory_order_release);
+    TEST_THREAD_RETURN;
+}
+
+static void test_error_publication_thread(void) {
+    ech *e = make_offline(1);
+    CHECK(e != NULL);
+    if (!e) return;
+    error_thread_ctx ctx;
+    ctx.engine = e;
+    atomic_init(&ctx.done, 0);
+    test_thread thread;
+    CHECK(test_thread_start(&thread, error_writer_thread, &ctx) == 0);
+    const char *observed = NULL;
+    while (!atomic_load_explicit(&ctx.done, memory_order_acquire)) {
+        const char *err = ech_backend_error(e);
+        if (err) {
+            observed = err;
+            CHECK(strcmp(err, "threaded backend failure") == 0);
+            break;
+        }
+        test_yield();
+    }
+    test_thread_join(thread);
+    if (!observed) observed = ech_backend_error(e);
+    CHECK(observed != NULL);
+    if (observed) {
+        CHECK(strcmp(observed, "threaded backend failure") == 0);
+        CHECK(ech_backend_error(e) == observed);
+    }
+    ech_destroy(e);
+}
+
+static void test_master_sanitize_and_process(void) {
+    CHECK(ech_sanitize_master_gain(NAN) == 1.0f);
+    CHECK(ech_sanitize_master_gain(-INFINITY) == 0.0f);
+    CHECK(ech_sanitize_master_gain(-2.0f) == 0.0f);
+    CHECK(ech_sanitize_master_gain(-0.0f) == 0.0f);
+    CHECK(ech_sanitize_master_gain(INFINITY) == 8.0f);
+    CHECK(ech_sanitize_master_gain(100.0f) == 8.0f);
+    CHECK_NEAR(ech_sanitize_master_gain(2.5f), 2.5f, 1e-6);
+
+    float buf[8];
+    const float input[8] = { 0.25f, -0.25f, NAN, INFINITY,
+                             -INFINITY, 1.5f, -1.5f, FLT_MIN / 4.0f };
+    for (int i = 0; i < 8; ++i) buf[i] = input[i];
+    ech_master_process(buf, 4, NAN);
+    CHECK_NEAR(buf[0], 0.25f, 1e-6);
+    CHECK_NEAR(buf[1], -0.25f, 1e-6);
+    CHECK(buf[2] == 0.0f);
+    CHECK_NEAR(buf[3], 1.0f, 1e-6);
+    CHECK_NEAR(buf[4], -1.0f, 1e-6);
+    CHECK_NEAR(buf[5], 1.0f, 1e-6);
+    CHECK_NEAR(buf[6], -1.0f, 1e-6);
+    CHECK(buf[7] == 0.0f);
+
+    for (int i = 6; i < 8; ++i) buf[i] = input[i];
+    buf[6] = 0.25f;
+    buf[7] = -0.25f;
+    ech_master_process(buf + 6, 1, -INFINITY);
+    CHECK(buf[6] == 0.0f && buf[7] == 0.0f);
+
+    float small[2] = { 0.25f, -0.25f };
+    ech_master_process(small, 1, INFINITY);
+    CHECK_NEAR(small[0], 1.0f, 1e-6);
+    CHECK_NEAR(small[1], -1.0f, 1e-6);
 }
 
 int main(void) {
@@ -1354,6 +2055,15 @@ int main(void) {
     test_position_update_smoothing();
     test_denormal_and_limiter();
     test_offline_zero_allocation();
+    test_bounded_drain_and_zero_frame();
+    test_fixed_time_block_invariance();
+    test_listener_stored_sanitized();
+    test_conversion_and_wave_format();
+    test_coreaudio_copy_helpers();
+    test_pipewire_timing_helpers();
+    test_mock_backend_and_errors();
+    test_error_publication_thread();
+    test_master_sanitize_and_process();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

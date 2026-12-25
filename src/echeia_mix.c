@@ -10,7 +10,6 @@
 #define ECH_PI 3.14159265358979323846
 #define ECH_MIN_DISTANCE_EPS 1e-6
 #define ECH_ITD_SECONDS 0.00065
-#define ECH_GAIN_SMOOTH_SECONDS 0.005
 
 static float read_delay_line(const float *line, uint32_t write_pos,
                              float delay) {
@@ -26,12 +25,9 @@ static float read_delay_line(const float *line, uint32_t write_pos,
 }
 
 static float lp_coeff_for_cutoff(double cutoff_hz, uint32_t sample_rate) {
-    double max_cutoff = 0.45 * (double)sample_rate;
-    if (cutoff_hz > max_cutoff) cutoff_hz = max_cutoff;
+    const double max_cutoff = 0.45 * (double)sample_rate;
     if (cutoff_hz < 20.0) cutoff_hz = 20.0;
-    if (cutoff_hz > max_cutoff && max_cutoff > 20.0) {
-        cutoff_hz = max_cutoff;
-    }
+    if (cutoff_hz > max_cutoff) cutoff_hz = max_cutoff;
     const double a = 1.0 - exp(-2.0 * ECH_PI * cutoff_hz /
                                (double)sample_rate);
     if (a < 0.0) return 0.0f;
@@ -39,9 +35,46 @@ static float lp_coeff_for_cutoff(double cutoff_hz, uint32_t sample_rate) {
     return (float)a;
 }
 
+static float smooth_frames_for_rate(uint32_t rate) {
+    const double frames = ECH_CONTROL_SMOOTH_SECONDS * (double)rate;
+    if (frames < 1.0) return 1.0f;
+    return (float)frames;
+}
+
+/* Retarget a linear control only when the requested target actually changes.
+ * The step spans a fixed duration independent of the render block size. */
+static void smooth_target(float *current, float *step, float *target,
+                          float new_target, float frames) {
+    if (new_target == *target) return;
+    *target = new_target;
+    const float delta = (float)(((double)new_target - (double)*current) /
+                                (double)frames);
+    if (delta == 0.0f) {
+        *current = new_target;
+        *step = 0.0f;
+    } else {
+        *step = delta;
+    }
+}
+
+static void advance_control(float *current, float *step, float target) {
+    if (*step == 0.0f) {
+        *current = target;
+        return;
+    }
+    const float next = *current + *step;
+    if ((*step > 0.0f && next >= target) ||
+        (*step < 0.0f && next <= target)) {
+        *current = target;
+        *step = 0.0f;
+    } else {
+        *current = next;
+    }
+}
+
 static void mix_voice_spatial_setup(ech_voice_slot *voice,
                                     const ech_listener_basis *basis,
-                                    uint32_t rate, uint32_t span) {
+                                    uint32_t rate) {
     const double rx = (double)voice->position.x - (double)basis->position.x;
     const double ry = (double)voice->position.y - (double)basis->position.y;
     const double rz = (double)voice->position.z - (double)basis->position.z;
@@ -97,14 +130,14 @@ static void mix_voice_spatial_setup(ech_voice_slot *voice,
     const double high_gain = 1.0 + 0.35 * elev;
 
     if (!voice->spatial_initialized) {
-        voice->ctl_att = (float)att;
-        voice->ctl_gain_l = (float)gain_l;
-        voice->ctl_gain_r = (float)gain_r;
-        voice->ctl_lp_l = lp_l;
-        voice->ctl_lp_r = lp_r;
-        voice->ctl_delay_l = (float)delay_l;
-        voice->ctl_delay_r = (float)delay_r;
-        voice->ctl_high_gain = (float)high_gain;
+        voice->ctl_att = voice->ctl_att_target = (float)att;
+        voice->ctl_gain_l = voice->ctl_gain_l_target = (float)gain_l;
+        voice->ctl_gain_r = voice->ctl_gain_r_target = (float)gain_r;
+        voice->ctl_lp_l = voice->ctl_lp_l_target = lp_l;
+        voice->ctl_lp_r = voice->ctl_lp_r_target = lp_r;
+        voice->ctl_delay_l = voice->ctl_delay_l_target = (float)delay_l;
+        voice->ctl_delay_r = voice->ctl_delay_r_target = (float)delay_r;
+        voice->ctl_high_gain = voice->ctl_high_gain_target = (float)high_gain;
         voice->ctl_att_step = 0.0f;
         voice->ctl_gain_l_step = 0.0f;
         voice->ctl_gain_r_step = 0.0f;
@@ -117,16 +150,23 @@ static void mix_voice_spatial_setup(ech_voice_slot *voice,
         return;
     }
 
-    const float inv = 1.0f / (float)(span ? span : 1u);
-    voice->ctl_att_step = ((float)att - voice->ctl_att) * inv;
-    voice->ctl_gain_l_step = ((float)gain_l - voice->ctl_gain_l) * inv;
-    voice->ctl_gain_r_step = ((float)gain_r - voice->ctl_gain_r) * inv;
-    voice->ctl_lp_l_step = (lp_l - voice->ctl_lp_l) * inv;
-    voice->ctl_lp_r_step = (lp_r - voice->ctl_lp_r) * inv;
-    voice->ctl_delay_l_step = ((float)delay_l - voice->ctl_delay_l) * inv;
-    voice->ctl_delay_r_step = ((float)delay_r - voice->ctl_delay_r) * inv;
-    voice->ctl_high_gain_step =
-        ((float)high_gain - voice->ctl_high_gain) * inv;
+    const float frames = smooth_frames_for_rate(rate);
+    smooth_target(&voice->ctl_att, &voice->ctl_att_step,
+                  &voice->ctl_att_target, (float)att, frames);
+    smooth_target(&voice->ctl_gain_l, &voice->ctl_gain_l_step,
+                  &voice->ctl_gain_l_target, (float)gain_l, frames);
+    smooth_target(&voice->ctl_gain_r, &voice->ctl_gain_r_step,
+                  &voice->ctl_gain_r_target, (float)gain_r, frames);
+    smooth_target(&voice->ctl_lp_l, &voice->ctl_lp_l_step,
+                  &voice->ctl_lp_l_target, lp_l, frames);
+    smooth_target(&voice->ctl_lp_r, &voice->ctl_lp_r_step,
+                  &voice->ctl_lp_r_target, lp_r, frames);
+    smooth_target(&voice->ctl_delay_l, &voice->ctl_delay_l_step,
+                  &voice->ctl_delay_l_target, (float)delay_l, frames);
+    smooth_target(&voice->ctl_delay_r, &voice->ctl_delay_r_step,
+                  &voice->ctl_delay_r_target, (float)delay_r, frames);
+    smooth_target(&voice->ctl_high_gain, &voice->ctl_high_gain_step,
+                  &voice->ctl_high_gain_target, (float)high_gain, frames);
 }
 
 void ech_mix_voice(ech *engine, ech_voice_slot *voice,
@@ -138,23 +178,14 @@ void ech_mix_voice(ech *engine, ech_voice_slot *voice,
     const uint32_t rate = engine->caps.sample_rate;
     const ech_pcm *pcm = &voice->pcm;
 
-    voice->pitch_current = voice->pitch_target;
-    voice->step_src = ((double)pcm->sample_rate / (double)rate) *
-                      (double)voice->pitch_current;
-    if (!(voice->step_src > 0.0) || !isfinite(voice->step_src)) {
-        voice->step_src = 0.0;
-    }
-
-    const uint32_t span = frames - start_frame;
     if (voice->spatial) {
-        mix_voice_spatial_setup(voice, basis, rate, span);
+        mix_voice_spatial_setup(voice, basis, rate);
     }
 
     float shelf_coeff = 0.6f;
     if (voice->spatial && pcm->channels == 1) {
         shelf_coeff = lp_coeff_for_cutoff(6000.0, rate);
     }
-    const float gain_step = 1.0f / (ECH_GAIN_SMOOTH_SECONDS * (float)rate);
 
     int finished = 0;
     for (uint32_t frame = start_frame; frame < frames; ++frame) {
@@ -196,6 +227,12 @@ void ech_mix_voice(ech *engine, ech_voice_slot *voice,
         }
         if (voice->cursor < 0.0) voice->cursor = 0.0;
 
+        advance_control(&voice->pitch_current, &voice->pitch_step,
+                        voice->pitch_target);
+        const float step = (float)(((double)pcm->sample_rate / (double)rate) *
+                                   (double)voice->pitch_current);
+        voice->step_src = (step > 0.0f && isfinite(step)) ? step : 0.0f;
+
         const uint32_t idx = (uint32_t)voice->cursor;
         const float frac = (float)(voice->cursor - (double)idx);
         uint32_t idx2;
@@ -212,9 +249,7 @@ void ech_mix_voice(ech *engine, ech_voice_slot *voice,
         float sr1;
         if (pcm->channels == 1) {
             sl0 = ech_clean_f32(pcm->samples[idx]);
-            if (!voice->looped && idx2 >= pcm->frame_count) {
-                sl1 = 0.0f;
-            } else if (idx2 >= pcm->frame_count) {
+            if (idx2 >= pcm->frame_count) {
                 sl1 = 0.0f;
             } else {
                 sl1 = ech_clean_f32(pcm->samples[idx2]);
@@ -239,17 +274,8 @@ void ech_mix_voice(ech *engine, ech_voice_slot *voice,
         const float sr =
             ech_clean_f32(sr0 + (sr1 - sr0) * frac);
 
-        if (voice->gain_current < voice->gain_target) {
-            voice->gain_current += gain_step;
-            if (voice->gain_current > voice->gain_target) {
-                voice->gain_current = voice->gain_target;
-            }
-        } else if (voice->gain_current > voice->gain_target) {
-            voice->gain_current -= gain_step;
-            if (voice->gain_current < voice->gain_target) {
-                voice->gain_current = voice->gain_target;
-            }
-        }
+        advance_control(&voice->gain_current, &voice->gain_step,
+                        voice->gain_target);
 
         float fade = 1.0f;
         if (voice->state == ECH_VOICE_STOPPING) {
@@ -261,14 +287,15 @@ void ech_mix_voice(ech *engine, ech_voice_slot *voice,
             }
         }
         const float g = voice->gain_current * fade;
+        const size_t obase = (size_t)frame * 2u;
 
         if (!voice->spatial) {
             if (pcm->channels == 1) {
-                out[frame * 2u] += sl * g;
-                out[frame * 2u + 1u] += sl * g;
+                out[obase] += sl * g;
+                out[obase + 1u] += sl * g;
             } else {
-                out[frame * 2u] += sl * g;
-                out[frame * 2u + 1u] += sr * g;
+                out[obase] += sl * g;
+                out[obase + 1u] += sr * g;
             }
         } else if (pcm->channels == 1) {
             const float x = sl;
@@ -295,26 +322,35 @@ void ech_mix_voice(ech *engine, ech_voice_slot *voice,
             voice->head_lp_l = left_lp;
             voice->head_lp_r = right_lp;
 
-            out[frame * 2u] +=
+            out[obase] +=
                 left_lp * voice->ctl_gain_l * voice->ctl_att * g;
-            out[frame * 2u + 1u] +=
+            out[obase + 1u] +=
                 right_lp * voice->ctl_gain_r * voice->ctl_att * g;
         } else {
-            out[frame * 2u] +=
+            out[obase] +=
                 sl * voice->ctl_gain_l * voice->ctl_att * g;
-            out[frame * 2u + 1u] +=
+            out[obase + 1u] +=
                 sr * voice->ctl_gain_r * voice->ctl_att * g;
         }
 
         if (voice->spatial) {
-            voice->ctl_att += voice->ctl_att_step;
-            voice->ctl_gain_l += voice->ctl_gain_l_step;
-            voice->ctl_gain_r += voice->ctl_gain_r_step;
-            voice->ctl_lp_l += voice->ctl_lp_l_step;
-            voice->ctl_lp_r += voice->ctl_lp_r_step;
-            voice->ctl_delay_l += voice->ctl_delay_l_step;
-            voice->ctl_delay_r += voice->ctl_delay_r_step;
-            voice->ctl_high_gain += voice->ctl_high_gain_step;
+            advance_control(&voice->ctl_att, &voice->ctl_att_step,
+                            voice->ctl_att_target);
+            advance_control(&voice->ctl_gain_l, &voice->ctl_gain_l_step,
+                            voice->ctl_gain_l_target);
+            advance_control(&voice->ctl_gain_r, &voice->ctl_gain_r_step,
+                            voice->ctl_gain_r_target);
+            advance_control(&voice->ctl_lp_l, &voice->ctl_lp_l_step,
+                            voice->ctl_lp_l_target);
+            advance_control(&voice->ctl_lp_r, &voice->ctl_lp_r_step,
+                            voice->ctl_lp_r_target);
+            advance_control(&voice->ctl_delay_l, &voice->ctl_delay_l_step,
+                            voice->ctl_delay_l_target);
+            advance_control(&voice->ctl_delay_r, &voice->ctl_delay_r_step,
+                            voice->ctl_delay_r_target);
+            advance_control(&voice->ctl_high_gain,
+                            &voice->ctl_high_gain_step,
+                            voice->ctl_high_gain_target);
         }
 
         voice->cursor += voice->step_src;
@@ -332,12 +368,6 @@ void ech_mix_voice(ech *engine, ech_voice_slot *voice,
         if (finished) break;
     }
 
-    if (!voice->looped && voice->cursor >= (double)pcm->frame_count) {
-        finished = 1;
-    }
-    if (voice->state == ECH_VOICE_STOPPING && voice->stop_remaining == 0) {
-        finished = 1;
-    }
     if (finished) {
         voice->state = ECH_VOICE_FREE;
     }
@@ -345,10 +375,9 @@ void ech_mix_voice(ech *engine, ech_voice_slot *voice,
 
 void ech_master_process(float *out, uint32_t frames, float master_gain) {
     if (!out) return;
-    float gain = master_gain;
-    if (!isfinite(gain) || gain < 0.0f) gain = 1.0f;
-    const uint32_t count = frames * 2u;
-    for (uint32_t i = 0; i < count; ++i) {
+    const float gain = ech_sanitize_master_gain(master_gain);
+    const size_t count = (size_t)frames * 2u;
+    for (size_t i = 0; i < count; ++i) {
         float x = out[i] * gain;
         if (isnan(x)) {
             x = 0.0f;

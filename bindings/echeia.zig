@@ -99,8 +99,24 @@ pub fn updateVoice(engine: *Engine, voice: Voice, update: *const VoiceUpdate) c_
     return c.ech_update_voice(engine, voice, update);
 }
 
+/// Number of commands rejected because the SPSC command ring was full.
 pub fn droppedCommands(engine: *const Engine) u64 {
     return c.ech_dropped_commands(engine);
+}
+
+/// Number of audio-thread voice-table rejections (not commands). Safe from
+/// any thread.
+pub fn droppedVoices(engine: *const Engine) u64 {
+    return c.ech_dropped_voices(engine);
+}
+
+/// Startup/runtime backend error text, or null while healthy (including a
+/// deliberately configured NONE backend). The returned slice is valid until
+/// the engine is destroyed.
+pub fn backendError(engine: *const Engine) ?[]const u8 {
+    const text = c.ech_backend_error(engine);
+    if (text == null) return null;
+    return std.mem.span(@as([*:0]const u8, @ptrCast(text)));
 }
 
 /// Render interleaved stereo frames into `out` (out.len must be even and

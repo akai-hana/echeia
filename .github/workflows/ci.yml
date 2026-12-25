@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: MPL-2.0
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-cmake:
+    name: Linux CMake (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_COMPILER=${{ matrix.compiler }}
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Build core + offline only
+        run: |
+          cmake -S . -B build-offline -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
+            -DECHEIA_ENABLE_PIPEWIRE=OFF -DECHEIA_ENABLE_ALSA=OFF
+          cmake --build build-offline --parallel
+          ctest --test-dir build-offline --output-on-failure
+
+  linux-sanitizers:
+    name: Linux Clang ASan + UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev
+      - name: Configure
+        run: |
+          cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build-san --parallel
+      - name: Test
+        run: ctest --test-dir build-san --output-on-failure
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+  linux-zig:
+    name: Linux Zig
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Check Zig formatting
+        run: zig fmt --check build.zig bindings/echeia.zig tests/echeia_zig_test.zig
+      - name: Test
+        run: zig build test
+      - name: Build
+        run: zig build
+      - name: Test core + offline only
+        run: zig build test -Dpipewire=false -Dalsa=false
+
+  linux-packaging:
+    name: Linux install consumers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev
+      - name: Build and install
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          cmake --install build --prefix "$RUNNER_TEMP/echeia-prefix"
+          test -f "$RUNNER_TEMP/echeia-prefix/share/doc/echeia/LICENSE"
+          test -f "$RUNNER_TEMP/echeia-prefix/share/doc/echeia/README.md"
+      - name: CMake find_package consumer
+        run: |
+          mkdir -p "$RUNNER_TEMP/cmake-consumer"
+          cat > "$RUNNER_TEMP/cmake-consumer/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(echeia_consumer LANGUAGES C)
+          find_package(echeia CONFIG REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE echeia::echeia)
+          EOF
+          cat > "$RUNNER_TEMP/cmake-consumer/main.c" <<'EOF'
+          #include <echeia.h>
+          int main(void) {
+              ech_config cfg = ech_config_default();
+              cfg.backend = ECH_BACKEND_OFFLINE;
+              ech *engine = ech_create(&cfg);
+              if (!engine) return 1;
+              float out[16];
+              int rc = ech_offline_render(engine, out, 8, 0);
+              ech_destroy(engine);
+              return rc == ECH_OK ? 0 : 1;
+          }
+          EOF
+          cmake -S "$RUNNER_TEMP/cmake-consumer" -B "$RUNNER_TEMP/cmake-consumer/build" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/echeia-prefix"
+          cmake --build "$RUNNER_TEMP/cmake-consumer/build"
+          "$RUNNER_TEMP/cmake-consumer/build/consumer"
+      - name: pkg-config consumer
+        run: |
+          export PKG_CONFIG_PATH="$(dirname "$(find "$RUNNER_TEMP/echeia-prefix" -name echeia.pc | head -n 1)")"
+          pkg-config --modversion echeia
+          pkg-config --cflags --libs --static echeia
+          cat > "$RUNNER_TEMP/pkg-consumer.c" <<'EOF'
+          #include <echeia.h>
+          int main(void) {
+              ech_config cfg = ech_config_default();
+              cfg.backend = ECH_BACKEND_OFFLINE;
+              ech *engine = ech_create(&cfg);
+              if (!engine) return 1;
+              float out[16];
+              int rc = ech_offline_render(engine, out, 8, 0);
+              ech_destroy(engine);
+              return rc == ECH_OK ? 0 : 1;
+          }
+          EOF
+          cc "$RUNNER_TEMP/pkg-consumer.c" -o "$RUNNER_TEMP/pkg-consumer" \
+            $(pkg-config --cflags --libs --static echeia)
+          "$RUNNER_TEMP/pkg-consumer"
+      - name: C++17 header smoke
+        run: |
+          cat > "$RUNNER_TEMP/header-smoke.cpp" <<'EOF'
+          #include <echeia.h>
+          int main() {
+              ech_config cfg = ech_config_default();
+              cfg.backend = ECH_BACKEND_OFFLINE;
+              ech *engine = ech_create(&cfg);
+              if (!engine) return 1;
+              ech_destroy(engine);
+              return 0;
+          }
+          EOF
+          c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude "$RUNNER_TEMP/header-smoke.cpp" \
+            build/libecheia.a -o "$RUNNER_TEMP/header-smoke" \
+            $(pkg-config --libs --static libpipewire-0.3 alsa) -lm -lpthread
+          "$RUNNER_TEMP/header-smoke"
+
+  windows-cmake:
+    name: Windows CMake
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+      - name: Build
+        run: cmake --build build --config Debug --parallel
+      - name: Test
+        run: ctest --test-dir build -C Debug --output-on-failure
+
+  windows-zig:
+    name: Windows Zig
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Test
+        run: zig build test
+      - name: Build
+        run: zig build
+
+  macos-cmake:
+    name: macOS CMake
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  macos-zig:
+    name: macOS Zig
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Test
+        run: zig build test
+      - name: Build
+        run: zig build

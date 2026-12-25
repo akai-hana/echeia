@@ -1,5 +1,21 @@
+# SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.16)
-project(echeia VERSION 0.1.0 LANGUAGES C)
+
+# include/echeia.h is the canonical version source.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/echeia.h" ECHEIA_VERSION_HEADER)
+foreach(_part MAJOR MINOR PATCH)
+    string(REGEX MATCH
+        "#define ECH_VERSION_${_part}[ \t]+([0-9]+)"
+        _match "${ECHEIA_VERSION_HEADER}")
+    if(NOT _match)
+        message(FATAL_ERROR "Could not parse ECH_VERSION_${_part} from include/echeia.h")
+    endif()
+    set(ECHEIA_VERSION_${_part} "${CMAKE_MATCH_1}")
+endforeach()
+set(ECHEIA_VERSION
+    "${ECHEIA_VERSION_MAJOR}.${ECHEIA_VERSION_MINOR}.${ECHEIA_VERSION_PATCH}")
+
+project(echeia VERSION ${ECHEIA_VERSION} LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -11,13 +27,39 @@ else()
 endif()
 option(ECHEIA_BUILD_TESTS "Build Echeia tests" ${ECHEIA_BUILD_TESTS_DEFAULT})
 
+set(ECHEIA_ENABLE_PIPEWIRE "AUTO" CACHE STRING
+    "Enable the PipeWire backend on Linux: AUTO, ON, or OFF")
+set_property(CACHE ECHEIA_ENABLE_PIPEWIRE PROPERTY STRINGS AUTO ON OFF)
+set(ECHEIA_ENABLE_ALSA "AUTO" CACHE STRING
+    "Enable the ALSA backend on Linux: AUTO, ON, or OFF")
+set_property(CACHE ECHEIA_ENABLE_ALSA PROPERTY STRINGS AUTO ON OFF)
+
+function(_echeia_normalize_backend_state var out)
+    string(TOUPPER "${${var}}" _state)
+    if(_state STREQUAL "" OR _state STREQUAL "AUTO")
+        set(_normalized AUTO)
+    elseif(_state MATCHES "^(ON|TRUE|YES|1)$")
+        set(_normalized ON)
+    elseif(_state MATCHES "^(OFF|FALSE|NO|0)$")
+        set(_normalized OFF)
+    else()
+        message(FATAL_ERROR
+            "${var} must be AUTO, ON, or OFF (got '${${var}}')")
+    endif()
+    set(${out} "${_normalized}" PARENT_SCOPE)
+endfunction()
+
+_echeia_normalize_backend_state(ECHEIA_ENABLE_PIPEWIRE ECHEIA_PIPEWIRE_STATE)
+_echeia_normalize_backend_state(ECHEIA_ENABLE_ALSA ECHEIA_ALSA_STATE)
+
 set(ECHEIA_SOURCES
     src/echeia.c
     src/echeia_mix.c
     src/echeia_offline.c
 )
 
-set(ECHEIA_PC_LIBS "")
+set(ECHEIA_PC_REQUIRES_PRIVATE "")
+set(ECHEIA_PC_LIBS_PRIVATE "")
 set(ECHEIA_CMAKE_DEPS "")
 set(ECHEIA_BUILT_PIPEWIRE OFF)
 set(ECHEIA_BUILT_ALSA OFF)
@@ -27,54 +69,91 @@ set(ECHEIA_BUILT_COREAUDIO OFF)
 if(WIN32)
     list(APPEND ECHEIA_SOURCES src/echeia_wasapi.c)
     set(ECHEIA_BUILT_WASAPI ON)
-    set(ECHEIA_PC_LIBS "-lole32 -loleaut32 -luuid")
-    set(ECHEIA_CMAKE_DEPS "find_dependency(Threads)\n")
+    set(ECHEIA_PC_LIBS_PRIVATE "-lole32 -loleaut32 -luuid")
 elseif(APPLE)
     list(APPEND ECHEIA_SOURCES src/echeia_coreaudio.c)
     set(ECHEIA_BUILT_COREAUDIO ON)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         find_package(Threads REQUIRED)
     endif()
-    set(ECHEIA_PC_LIBS
+    set(ECHEIA_PC_LIBS_PRIVATE
         "-framework AudioToolbox -framework CoreAudio -framework CoreFoundation")
     if(TARGET Threads::Threads)
         string(APPEND ECHEIA_CMAKE_DEPS "find_dependency(Threads)\n")
     endif()
 else()
     find_package(Threads REQUIRED)
-    set(ECHEIA_PC_LIBS "-lm -lpthread")
+    set(ECHEIA_PC_LIBS_PRIVATE "-lm -lpthread")
     string(APPEND ECHEIA_CMAKE_DEPS "find_dependency(Threads)\n")
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        find_package(PkgConfig QUIET)
-        if(PkgConfig_FOUND)
-            pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
-            if(PIPEWIRE_FOUND)
-                list(APPEND ECHEIA_SOURCES src/echeia_pipewire.c)
-                set(ECHEIA_BUILT_PIPEWIRE ON)
-                set(ECHEIA_PC_LIBS "${ECHEIA_PC_LIBS} -lpipewire-0.3")
-                string(APPEND ECHEIA_CMAKE_DEPS
-                    "find_dependency(PkgConfig)\n"
-                    "pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)\n"
-                )
-            else()
-                message(STATUS "Echeia: libpipewire-0.3 not found; PipeWire backend disabled")
-            endif()
+        if(NOT ECHEIA_PIPEWIRE_STATE STREQUAL "OFF" OR
+           NOT ECHEIA_ALSA_STATE STREQUAL "OFF")
+            find_package(PkgConfig QUIET)
+        endif()
 
-            pkg_check_modules(ALSA QUIET IMPORTED_TARGET alsa)
-            if(ALSA_FOUND)
-                list(APPEND ECHEIA_SOURCES src/echeia_alsa.c)
-                set(ECHEIA_BUILT_ALSA ON)
-                set(ECHEIA_PC_LIBS "${ECHEIA_PC_LIBS} -lasound")
-                string(APPEND ECHEIA_CMAKE_DEPS
-                    "find_dependency(PkgConfig)\n"
-                    "pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)\n"
-                )
-            else()
-                message(STATUS "Echeia: alsa not found; ALSA backend disabled")
-            endif()
+        if(ECHEIA_PIPEWIRE_STATE STREQUAL "OFF")
+            message(STATUS "Echeia: PipeWire backend disabled by ECHEIA_ENABLE_PIPEWIRE=OFF")
         else()
-            message(STATUS "Echeia: pkg-config not found; PipeWire and ALSA backends disabled")
+            if(PkgConfig_FOUND)
+                pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
+                if(PIPEWIRE_FOUND)
+                    list(APPEND ECHEIA_SOURCES src/echeia_pipewire.c)
+                    set(ECHEIA_BUILT_PIPEWIRE ON)
+                    list(APPEND ECHEIA_PC_REQUIRES_PRIVATE libpipewire-0.3)
+                elseif(ECHEIA_PIPEWIRE_STATE STREQUAL "ON")
+                    message(FATAL_ERROR
+                        "ECHEIA_ENABLE_PIPEWIRE=ON but libpipewire-0.3 was not found")
+                else()
+                    message(STATUS "Echeia: libpipewire-0.3 not found; PipeWire backend disabled")
+                endif()
+            elseif(ECHEIA_PIPEWIRE_STATE STREQUAL "ON")
+                message(FATAL_ERROR
+                    "ECHEIA_ENABLE_PIPEWIRE=ON but pkg-config was not found")
+            else()
+                message(STATUS "Echeia: pkg-config not found; PipeWire backend disabled")
+            endif()
+        endif()
+
+        if(ECHEIA_ALSA_STATE STREQUAL "OFF")
+            message(STATUS "Echeia: ALSA backend disabled by ECHEIA_ENABLE_ALSA=OFF")
+        else()
+            if(PkgConfig_FOUND)
+                pkg_check_modules(ALSA QUIET IMPORTED_TARGET alsa)
+                if(ALSA_FOUND)
+                    list(APPEND ECHEIA_SOURCES src/echeia_alsa.c)
+                    set(ECHEIA_BUILT_ALSA ON)
+                    list(APPEND ECHEIA_PC_REQUIRES_PRIVATE alsa)
+                elseif(ECHEIA_ALSA_STATE STREQUAL "ON")
+                    message(FATAL_ERROR
+                        "ECHEIA_ENABLE_ALSA=ON but alsa was not found")
+                else()
+                    message(STATUS "Echeia: alsa not found; ALSA backend disabled")
+                endif()
+            elseif(ECHEIA_ALSA_STATE STREQUAL "ON")
+                message(FATAL_ERROR
+                    "ECHEIA_ENABLE_ALSA=ON but pkg-config was not found")
+            else()
+                message(STATUS "Echeia: pkg-config not found; ALSA backend disabled")
+            endif()
+        endif()
+
+        if(ECHEIA_BUILT_PIPEWIRE OR ECHEIA_BUILT_ALSA)
+            string(PREPEND ECHEIA_CMAKE_DEPS "find_dependency(PkgConfig)\n")
+            if(ECHEIA_BUILT_PIPEWIRE)
+                string(APPEND ECHEIA_CMAKE_DEPS
+                    "pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)\n")
+            endif()
+            if(ECHEIA_BUILT_ALSA)
+                string(APPEND ECHEIA_CMAKE_DEPS
+                    "pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)\n")
+            endif()
+        endif()
+    else()
+        if(ECHEIA_PIPEWIRE_STATE STREQUAL "ON" OR
+           ECHEIA_ALSA_STATE STREQUAL "ON")
+            message(FATAL_ERROR
+                "PipeWire and ALSA backends are only supported on Linux")
         endif()
     endif()
 endif()
@@ -143,6 +222,8 @@ if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
 else()
     set(ECHEIA_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
 endif()
+string(JOIN " " ECHEIA_PC_REQUIRES_PRIVATE_STRING
+    ${ECHEIA_PC_REQUIRES_PRIVATE})
 configure_file(echeia.pc.in echeia.pc @ONLY)
 
 set(ECHEIA_CMAKE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/echeia")
@@ -168,6 +249,7 @@ install(TARGETS echeia EXPORT echeiaTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(FILES include/echeia.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES LICENSE README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(EXPORT echeiaTargets
     FILE echeiaTargets.cmake
     NAMESPACE echeia::
@@ -206,7 +288,14 @@ if(ECHEIA_BUILD_TESTS)
             "-Wl,--wrap=calloc"
             "-Wl,--wrap=realloc"
             "-Wl,--wrap=free"
+            "-Wl,--wrap=posix_memalign"
         )
     endif()
     add_test(NAME test_echeia COMMAND test_echeia)
+    add_test(NAME version_consistency
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXPECTED_VERSION=${PROJECT_VERSION}"
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_version.cmake"
+    )
 endif()

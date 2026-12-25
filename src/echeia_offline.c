@@ -32,7 +32,7 @@ int ech_offline_render(ech *engine, float *out, uint32_t frames,
         return ECH_ERR_UNSUPPORTED;
     }
     if (!out) return ECH_ERR_INVALID;
-    if (frames == 0) return ECH_OK;
+    if (frames > ECH_MAX_RENDER_FRAMES) return ECH_ERR_INVALID;
     ech_core_render(engine, out, frames, period_start_ns);
     return ECH_OK;
 }

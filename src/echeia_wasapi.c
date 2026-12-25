@@ -60,7 +60,7 @@ typedef struct ech_wasapi_state {
     HANDLE buffer_event;
     HANDLE stop_event;
     HANDLE thread;
-    int setup_ok;
+    _Atomic int setup_ok;
     char error[ECH_REASON_CAPACITY];
     _Atomic int stop;
 } ech_wasapi_state;
@@ -74,29 +74,33 @@ static void wasapi_set_error(ech_wasapi_state *st, const char *what,
 
 static int wasapi_format_kind(const WAVEFORMATEX *fmt) {
     if (!fmt || fmt->nChannels != 2) return -1;
-    WORD tag = fmt->wFormatTag;
-    if (tag == WAVE_FORMAT_IEEE_FLOAT) {
-        return fmt->wBitsPerSample == 32 ? ECH_WASAPI_F32 : -1;
-    }
-    if (tag == WAVE_FORMAT_PCM) {
-        if (fmt->wBitsPerSample == 16) return ECH_WASAPI_S16;
-        if (fmt->wBitsPerSample == 32) return ECH_WASAPI_S32;
-        return -1;
-    }
-    if (tag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+    uint32_t subformat_tag = 0;
+    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+        if (fmt->cbSize < 22u) return -1;
         const WAVEFORMATEXTENSIBLE *ext =
             (const WAVEFORMATEXTENSIBLE *)fmt;
         if (IsEqualGUID(&ext->SubFormat,
-                        &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) &&
-            fmt->wBitsPerSample == 32) {
-            return ECH_WASAPI_F32;
-        }
-        if (IsEqualGUID(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM)) {
-            if (fmt->wBitsPerSample == 16) return ECH_WASAPI_S16;
-            if (fmt->wBitsPerSample == 32) return ECH_WASAPI_S32;
+                        &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) {
+            subformat_tag = ECH_WAVE_FORMAT_IEEE_FLOAT;
+        } else if (IsEqualGUID(&ext->SubFormat,
+                               &KSDATAFORMAT_SUBTYPE_PCM)) {
+            subformat_tag = ECH_WAVE_FORMAT_PCM;
+        } else {
+            return -1;
         }
     }
-    return -1;
+    const ech_wave_format_kind kind = ech_classify_wave_format(
+        fmt->wFormatTag, fmt->wBitsPerSample, fmt->cbSize, subformat_tag);
+    switch (kind) {
+    case ECH_WAVE_F32:
+        return ECH_WASAPI_F32;
+    case ECH_WAVE_S16:
+        return ECH_WASAPI_S16;
+    case ECH_WAVE_S32:
+        return ECH_WASAPI_S32;
+    default:
+        return -1;
+    }
 }
 
 static void wasapi_release_com(ech_wasapi_state *st) {
@@ -120,38 +124,24 @@ static void wasapi_release_com(ech_wasapi_state *st) {
 
 static void wasapi_convert(const float *src, UINT32 frames, BYTE *dst,
                            int kind) {
-    size_t count = (size_t)frames * 2u;
+    const size_t count = (size_t)frames * 2u;
     if (kind == ECH_WASAPI_F32) {
-        memcpy(dst, src, count * sizeof(float));
+        for (size_t i = 0; i < count; ++i) {
+            ((float *)dst)[i] = ech_clean_f32(src[i]);
+        }
         return;
     }
     if (kind == ECH_WASAPI_S16) {
         int16_t *out = (int16_t *)dst;
         for (size_t i = 0; i < count; ++i) {
-            float v = ech_clean_f32(src[i]);
-            if (v > 1.0f) v = 1.0f;
-            if (v < -1.0f) v = -1.0f;
-            float scaled = v * 32767.0f;
-            out[i] = (int16_t)(scaled >= 0.0f ? scaled + 0.5f
-                                               : scaled - 0.5f);
+            out[i] = ech_float_to_s16(ech_clean_f32(src[i]));
         }
         return;
     }
     if (kind == ECH_WASAPI_S32) {
         int32_t *out = (int32_t *)dst;
         for (size_t i = 0; i < count; ++i) {
-            float v = ech_clean_f32(src[i]);
-            if (v > 1.0f) v = 1.0f;
-            if (v < -1.0f) v = -1.0f;
-            double scaled = (double)v * 2147483647.0;
-            if (scaled >= 2147483647.0) {
-                out[i] = INT32_MAX;
-            } else if (scaled <= -2147483647.0) {
-                out[i] = -2147483647;
-            } else {
-                out[i] = (int32_t)(scaled >= 0.0 ? scaled + 0.5
-                                                  : scaled - 0.5);
-            }
+            out[i] = ech_float_to_s32(ech_clean_f32(src[i]));
         }
     }
 }
@@ -345,6 +335,13 @@ static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
         wasapi_set_error(st, "GetBufferSize", FAILED(hr) ? hr : E_FAIL);
         return -1;
     }
+    if (st->buffer_frames > ECH_MAX_RENDER_FRAMES ||
+        st->buffer_frames > SIZE_MAX / (2u * sizeof(float))) {
+        snprintf(st->error, sizeof(st->error),
+                 "wasapi: device buffer size %lu is too large",
+                 (unsigned long)st->buffer_frames);
+        return -1;
+    }
 
     hr = st->client->lpVtbl->GetService(
         st->client, &IID_IAudioRenderClient, (void **)&st->render);
@@ -360,14 +357,13 @@ static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
         return -1;
     }
 
-    engine->caps.sample_rate = st->rate;
-    engine->caps.buffer_frames = st->buffer_frames;
-
     hr = st->client->lpVtbl->Start(st->client);
     if (FAILED(hr)) {
         wasapi_set_error(st, "IAudioClient::Start", hr);
         return -1;
     }
+    engine->caps.sample_rate = st->rate;
+    engine->caps.buffer_frames = st->buffer_frames;
     return 0;
 }
 
@@ -390,45 +386,73 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
         return 1;
     }
 
-    st->setup_ok = 1;
+    atomic_store_explicit(&st->setup_ok, 1, memory_order_release);
     SetEvent(st->ready_event);
 
     HANDLE handles[2];
     handles[0] = st->stop_event;
     handles[1] = st->buffer_event;
 
+    int runtime_error = 0;
     while (!atomic_load_explicit(&st->stop, memory_order_acquire)) {
         DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
         if (wait == WAIT_OBJECT_0) break;
+        if (wait == WAIT_FAILED) {
+            snprintf(st->error, sizeof(st->error),
+                     "wasapi: WaitForMultipleObjects failed (0x%08lX)",
+                     (unsigned long)GetLastError());
+            runtime_error = 1;
+            break;
+        }
         if (wait != WAIT_OBJECT_0 + 1) {
-            if (wait == WAIT_FAILED) break;
-            continue;
+            snprintf(st->error, sizeof(st->error),
+                     "wasapi: unexpected wait result (%lu)",
+                     (unsigned long)wait);
+            runtime_error = 1;
+            break;
         }
         if (atomic_load_explicit(&st->stop, memory_order_acquire)) break;
 
         UINT32 padding = 0;
         HRESULT hr = st->client->lpVtbl->GetCurrentPadding(
             st->client, &padding);
-        if (FAILED(hr)) break;
+        if (FAILED(hr)) {
+            wasapi_set_error(st, "IAudioClient::GetCurrentPadding", hr);
+            runtime_error = 1;
+            break;
+        }
         if (padding >= st->buffer_frames) continue;
         UINT32 frames = st->buffer_frames - padding;
         if (frames > st->buffer_frames) frames = st->buffer_frames;
 
         uint64_t anchor = ech_now_ns();
-        anchor += (uint64_t)padding * 1000000000ull / st->rate;
+        anchor += (uint64_t)padding * 1000000000ull / (uint64_t)st->rate;
 
         ech_core_render(st->engine, st->mix_buffer, frames, anchor);
 
         BYTE *device_data = NULL;
         hr = st->render->lpVtbl->GetBuffer(st->render, frames,
                                            &device_data);
-        if (FAILED(hr) || !device_data) break;
+        if (FAILED(hr) || !device_data) {
+            wasapi_set_error(st, "IAudioRenderClient::GetBuffer",
+                             FAILED(hr) ? hr : E_FAIL);
+            runtime_error = 1;
+            break;
+        }
         wasapi_convert(st->mix_buffer, frames, device_data,
                        st->format_kind);
         hr = st->render->lpVtbl->ReleaseBuffer(st->render, frames, 0);
-        if (FAILED(hr)) break;
+        if (FAILED(hr)) {
+            wasapi_set_error(st, "IAudioRenderClient::ReleaseBuffer", hr);
+            runtime_error = 1;
+            break;
+        }
     }
 
+    if (runtime_error) {
+        ech_backend_report_error(
+            st->engine, st->error[0] ? st->error : "wasapi: playback failed");
+    }
     if (st->client) {
         st->client->lpVtbl->Stop(st->client);
     }
@@ -456,6 +480,7 @@ static int wasapi_start(ech *engine, char *err, size_t err_cap) {
     }
     st->engine = engine;
     atomic_init(&st->stop, 0);
+    atomic_init(&st->setup_ok, 0);
 
     st->ready_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     st->buffer_event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -477,19 +502,18 @@ static int wasapi_start(ech *engine, char *err, size_t err_cap) {
         return -1;
     }
 
-    DWORD wait = WaitForSingleObject(st->ready_event, 10000);
-    if (wait != WAIT_OBJECT_0 || !st->setup_ok) {
-        if (wait != WAIT_OBJECT_0) {
-            atomic_store_explicit(&st->stop, 1, memory_order_release);
-            SetEvent(st->stop_event);
-        }
+    /* COM/device initialization may block; ech_create() documents that it
+     * waits for the playback thread to complete setup or fail. Every failure
+     * path signals ready_event and exits the worker before this join. */
+    const DWORD wait = WaitForSingleObject(st->ready_event, INFINITE);
+    const int ok = wait == WAIT_OBJECT_0 &&
+                   atomic_load_explicit(&st->setup_ok,
+                                        memory_order_acquire) != 0;
+    if (!ok) {
         WaitForSingleObject(st->thread, INFINITE);
         if (err && err_cap) {
             if (st->error[0]) {
                 snprintf(err, err_cap, "%s", st->error);
-            } else if (wait != WAIT_OBJECT_0) {
-                snprintf(err, err_cap,
-                         "wasapi: timed out initializing audio stream");
             } else {
                 snprintf(err, err_cap,
                          "wasapi: audio stream initialization failed");

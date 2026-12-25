@@ -24,11 +24,28 @@ fn hasPkgConfig(b: *std.Build, package: []const u8) bool {
     };
 }
 
+fn addPlatformMacros(
+    target: std.Build.ResolvedTarget,
+    module: *std.Build.Module,
+    options: BackendOptions,
+) void {
+    switch (target.result.os.tag) {
+        .linux => {
+            if (options.pipewire) module.addCMacro("ECHEIA_HAS_PIPEWIRE", "1");
+            if (options.alsa) module.addCMacro("ECHEIA_HAS_ALSA", "1");
+        },
+        .windows => module.addCMacro("ECHEIA_HAS_WASAPI", "1"),
+        .macos => module.addCMacro("ECHEIA_HAS_COREAUDIO", "1"),
+        else => {},
+    }
+}
+
 fn addPlatformBackend(
     target: std.Build.ResolvedTarget,
     module: *std.Build.Module,
     options: BackendOptions,
 ) void {
+    addPlatformMacros(target, module, options);
     switch (target.result.os.tag) {
         .linux => {
             if (options.pipewire) {
@@ -36,7 +53,6 @@ fn addPlatformBackend(
                     .files = &.{"src/echeia_pipewire.c"},
                     .flags = c_flags,
                 });
-                module.addCMacro("ECHEIA_HAS_PIPEWIRE", "1");
                 module.linkSystemLibrary("libpipewire-0.3", .{
                     .use_pkg_config = .yes,
                 });
@@ -46,7 +62,6 @@ fn addPlatformBackend(
                     .files = &.{"src/echeia_alsa.c"},
                     .flags = c_flags,
                 });
-                module.addCMacro("ECHEIA_HAS_ALSA", "1");
                 module.linkSystemLibrary("asound", .{ .use_pkg_config = .no });
             }
             module.linkSystemLibrary("pthread", .{});
@@ -57,16 +72,15 @@ fn addPlatformBackend(
                 .files = &.{"src/echeia_wasapi.c"},
                 .flags = c_flags,
             });
-            module.addCMacro("ECHEIA_HAS_WASAPI", "1");
             module.linkSystemLibrary("ole32", .{});
             module.linkSystemLibrary("oleaut32", .{});
+            module.linkSystemLibrary("uuid", .{});
         },
         .macos => {
             module.addCSourceFiles(.{
                 .files = &.{"src/echeia_coreaudio.c"},
                 .flags = c_flags,
             });
-            module.addCMacro("ECHEIA_HAS_COREAUDIO", "1");
             module.linkFramework("AudioToolbox", .{});
             module.linkFramework("CoreAudio", .{});
             module.linkFramework("CoreFoundation", .{});
@@ -80,17 +94,19 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     // On native Linux, default each optional backend to whether its pkg-config
     // development package is present, matching the CMake build. Explicit
-    // `-Dpipewire=...` / `-Dalsa=...` options override the probe.
+    // `-Dpipewire=...` / `-Dalsa=...` options override the probe, including
+    // for cross-compilation (where AUTO defaults to disabled because the
+    // host probe cannot prove target libraries exist).
     const native_linux = target.result.os.tag == .linux and target.query.isNative();
     const pipewire_option = b.option(
         bool,
         "pipewire",
-        "Enable PipeWire backend on Linux (default: auto-detect)",
+        "Enable PipeWire backend on Linux (default: auto-detect when native)",
     );
     const alsa_option = b.option(
         bool,
         "alsa",
-        "Enable ALSA backend on Linux (default: auto-detect)",
+        "Enable ALSA backend on Linux (default: auto-detect when native)",
     );
     const backend_options = BackendOptions{
         .pipewire = pipewire_option orelse
@@ -108,20 +124,9 @@ pub fn build(b: *std.Build) void {
     translate_c.addIncludePath(b.path("include"));
     const c_mod = translate_c.addModule("echeia_c");
 
-    // Zig module: imports the translated header and carries the C sources and
-    // the target-appropriate platform backend + system libraries.
-    const mod = b.addModule("echeia", .{
-        .root_source_file = b.path("bindings/echeia.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    mod.addImport("echeia_c", c_mod);
-    mod.addIncludePath(b.path("include"));
-    mod.addCSourceFiles(.{ .files = core_sources, .flags = c_flags });
-    addPlatformBackend(target, mod, backend_options);
-
-    // Static C library for non-Zig consumers / installation.
+    // Static C library containing the core mixer and platform backend. The
+    // Zig binding module and the C tests link this artifact instead of
+    // recompiling the C sources.
     const lib_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -138,6 +143,17 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib);
     lib.installHeader(b.path("include/echeia.h"), "echeia.h");
 
+    // Zig module: imports the translated header and wraps the static library.
+    const mod = b.addModule("echeia", .{
+        .root_source_file = b.path("bindings/echeia.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addImport("echeia_c", c_mod);
+    mod.addIncludePath(b.path("include"));
+    mod.linkLibrary(lib);
+
     // Zig binding tests.
     const zig_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -149,7 +165,8 @@ pub fn build(b: *std.Build) void {
     zig_tests.root_module.addImport("echeia", mod);
     const run_zig_tests = b.addRunArtifact(zig_tests);
 
-    // C tests compile the core, platform backend, and test file.
+    // C tests compile the test file and link the static library. The CMake
+    // build additionally enables the allocator wrap guard on Linux.
     const c_tests = b.addExecutable(.{
         .name = "test_echeia",
         .root_module = b.createModule(.{
@@ -160,16 +177,12 @@ pub fn build(b: *std.Build) void {
     });
     c_tests.root_module.addIncludePath(b.path("include"));
     c_tests.root_module.addIncludePath(b.path("src"));
-    c_tests.root_module.addCSourceFiles(.{
-        .files = &.{
-            "src/echeia.c",
-            "src/echeia_mix.c",
-            "src/echeia_offline.c",
-            "tests/test_echeia.c",
-        },
+    c_tests.root_module.addCSourceFile(.{
+        .file = b.path("tests/test_echeia.c"),
         .flags = c_flags,
     });
-    addPlatformBackend(target, c_tests.root_module, backend_options);
+    addPlatformMacros(target, c_tests.root_module, backend_options);
+    c_tests.root_module.linkLibrary(lib);
     const run_c_tests = b.addRunArtifact(c_tests);
 
     const test_step = b.step("test", "Run C and Zig tests");
