@@ -44,20 +44,12 @@ typedef struct ech_alsa_state {
     int wake_pipe[2];
 } ech_alsa_state;
 
-static const char *alsa_error_name(void) { return "alsa"; }
-
 static void alsa_report_code(ech_alsa_state *st, const char *context,
                              int code) {
     char message[ECH_REASON_CAPACITY];
     snprintf(message, sizeof(message), "alsa: %s: %s", context,
              snd_strerror(code));
     ech_backend_report_error(st->engine, message);
-}
-
-static void alsa_report_text(ech_alsa_state *st, const char *message) {
-    char full[ECH_REASON_CAPACITY];
-    snprintf(full, sizeof(full), "%s: %s", alsa_error_name(), message);
-    ech_backend_report_error(st->engine, full);
 }
 
 static void alsa_close_wake(ech_alsa_state *st) {

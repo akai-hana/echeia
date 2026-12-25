@@ -981,9 +981,9 @@ static void handle_play(ech *engine, const ech_command *cmd, uint32_t frames,
     slot->pitch_current = play->pitch;
     slot->pitch_target = play->pitch;
     slot->pitch_step = 0.0f;
-    slot->step_src = ((double)slot->pcm.sample_rate /
-                      (double)engine->caps.sample_rate) *
-                     (double)slot->pitch_current;
+    slot->step_src = (float)(((double)slot->pcm.sample_rate /
+                              (double)engine->caps.sample_rate) *
+                             (double)slot->pitch_current);
     slot->spatial = (uint32_t)play->spatial;
     slot->position = play->position;
     slot->min_distance = play->min_distance;

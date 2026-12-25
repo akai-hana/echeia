@@ -63,11 +63,11 @@ Echeia is guided by these principles:
 - **Accurate living documentation:** update tests and docs with behavior
   changes, and record intentional limitations instead of stale claims.
 
-These principles are goals, not rigid cages. Contributors and agents
-implementing `PLAN.md` may refine unspecified details, extend the plan, or fix
-additional rough edges whenever doing so clearly serves these goals — while
-keeping Echeia simple, lightweight, and within its focused scope, and updating
-tests and documentation accordingly.
+These principles are goals, not rigid cages. Contributors and agents may
+refine unspecified details, extend the design, or fix additional rough edges
+whenever doing so clearly serves these goals — while keeping Echeia simple,
+lightweight, and within its focused scope, and updating tests and
+documentation accordingly.
 
 ## Contents
 

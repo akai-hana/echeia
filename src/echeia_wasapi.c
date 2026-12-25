@@ -335,8 +335,7 @@ static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
         wasapi_set_error(st, "GetBufferSize", FAILED(hr) ? hr : E_FAIL);
         return -1;
     }
-    if (st->buffer_frames > ECH_MAX_RENDER_FRAMES ||
-        st->buffer_frames > SIZE_MAX / (2u * sizeof(float))) {
+    if (st->buffer_frames > ECH_MAX_RENDER_FRAMES) {
         snprintf(st->error, sizeof(st->error),
                  "wasapi: device buffer size %lu is too large",
                  (unsigned long)st->buffer_frames);

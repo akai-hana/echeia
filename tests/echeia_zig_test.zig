@@ -49,12 +49,12 @@ test "version constants and defaults mirror echeia.h" {
     try std.testing.expectEqual(@as(u8, 128), desc.priority);
 }
 
-test "offline render rejects empty, odd, and null-backed slices" {
+test "offline render accepts empty and even slices, rejects odd" {
     const engine = try makeOffline(2);
     defer echeia.destroy(engine);
 
     var out = std.mem.zeroes([8]f32);
-    try std.testing.expectEqual(echeia.err_invalid, echeia.offlineRender(engine, out[0..0], 0));
+    try std.testing.expectEqual(echeia.ok, echeia.offlineRender(engine, out[0..0], 0));
     try std.testing.expectEqual(echeia.err_invalid, echeia.offlineRender(engine, out[0..1], 0));
     try std.testing.expectEqual(echeia.err_invalid, echeia.offlineRender(engine, out[0..3], 0));
     try std.testing.expectEqual(echeia.ok, echeia.offlineRender(engine, out[0..2], 0));

@@ -119,13 +119,16 @@ pub fn backendError(engine: *const Engine) ?[]const u8 {
     return std.mem.span(@as([*:0]const u8, @ptrCast(text)));
 }
 
-/// Render interleaved stereo frames into `out` (out.len must be even and
-/// nonzero). Never allocates.
+/// Render interleaved stereo frames into `out` (out.len must be even). An
+/// empty slice drains queued commands without producing audio frames. Never
+/// allocates.
 pub fn offlineRender(engine: *Engine, out: []f32, period_start_ns: u64) c_int {
-    if (out.len < 2 or (out.len & 1) != 0) return c.ECH_ERR_INVALID;
+    if ((out.len & 1) != 0) return c.ECH_ERR_INVALID;
     const frames = out.len / 2;
     if (frames > std.math.maxInt(u32)) return c.ECH_ERR_INVALID;
-    return c.ech_offline_render(engine, out.ptr, @intCast(frames), period_start_ns);
+    var dummy: f32 = 0.0;
+    const ptr: [*]f32 = if (out.len == 0) @ptrCast(&dummy) else out.ptr;
+    return c.ech_offline_render(engine, ptr, @intCast(frames), period_start_ns);
 }
 
 /// Null-terminated C diagnostic string to a slice; null becomes "".
