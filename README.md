@@ -33,13 +33,11 @@ configuration, an uncompiled explicit backend, and allocation failure still
 return `NULL`.
 
 > [!NOTE]
-> Echeia hasn't been extensively tested on platforms other than Linux, and the
-> ALSA backend still needs verification on a system with an audio device and
-> ALSA development headers installed. I've tried my best through
-> virtualization, but I might've missed something. Testers, issues and PRs for
-> the ALSA, Windows and macOS backends are very welcome.
+> Echeia hasn't been extensively tested on platforms other than Linux, and the \
+> ALSA backend still needs verification on real audio hardware. \
+> Testers, issues, and PRs for the ALSA, Windows, and macOS backends are very welcome.
 >
-> PRs to add bindings to other languages are also appreciated.
+> PRs for bindings to other languages are also appreciated.
 
 ## Principles
 
