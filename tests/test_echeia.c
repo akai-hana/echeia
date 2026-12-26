@@ -1859,12 +1859,15 @@ static void test_pipewire_timing_helpers(void) {
 /* Mock backend lifecycle, rollback, and error status                        */
 /* ------------------------------------------------------------------------- */
 
-static int g_mock_start_calls;
+static int g_mock_prepare_calls;
+static int g_mock_activate_calls;
 static int g_mock_stop_calls;
+static int g_mock_dispose_calls;
 static int g_mock_fail;
+static int g_mock_fail_activate;
 
-static int mock_backend_start(ech *engine, char *err, size_t err_cap) {
-    ++g_mock_start_calls;
+static int mock_backend_prepare(ech *engine, char *err, size_t err_cap) {
+    ++g_mock_prepare_calls;
     if (g_mock_fail) {
         engine->caps.backend = ECH_BACKEND_COREAUDIO;
         engine->caps.backend_name = "bogus";
@@ -1881,13 +1884,32 @@ static int mock_backend_start(ech *engine, char *err, size_t err_cap) {
     return 0;
 }
 
+static int mock_backend_activate(ech *engine, char *err, size_t err_cap) {
+    (void)engine;
+    ++g_mock_activate_calls;
+    if (g_mock_fail_activate) {
+        if (err && err_cap) snprintf(err, err_cap, "mock activate failure");
+        return -1;
+    }
+    return 0;
+}
+
 static void mock_backend_stop(ech *engine) {
     (void)engine;
     ++g_mock_stop_calls;
 }
 
+static void mock_backend_dispose(ech *engine) {
+    (void)engine;
+    ++g_mock_dispose_calls;
+}
+
 static const ech_backend_ops g_mock_ops = {
-    "mock", mock_backend_start, mock_backend_stop,
+    "mock",
+    mock_backend_prepare,
+    mock_backend_activate,
+    mock_backend_stop,
+    mock_backend_dispose,
 };
 
 static void test_mock_backend_and_errors(void) {
@@ -1904,11 +1926,17 @@ static void test_mock_backend_and_errors(void) {
         CHECK(ech_backend_error(e) == NULL);
         char err[64] = "unchanged";
         g_mock_fail = 1;
-        g_mock_start_calls = 0;
+        g_mock_fail_activate = 0;
+        g_mock_prepare_calls = 0;
+        g_mock_activate_calls = 0;
         g_mock_stop_calls = 0;
+        g_mock_dispose_calls = 0;
         CHECK(ech_try_start_backend(e, ECH_BACKEND_OFFLINE, &g_mock_ops, err,
                                     sizeof(err)) == -1);
-        CHECK(g_mock_start_calls == 1);
+        CHECK(g_mock_prepare_calls == 1);
+        CHECK(g_mock_activate_calls == 0);
+        CHECK(g_mock_stop_calls == 0);
+        CHECK(g_mock_dispose_calls == 0);
         CHECK(strcmp(err, "mock failure") == 0);
         CHECK(e->caps.backend == ECH_BACKEND_NONE);
         CHECK(strcmp(e->caps.backend_name, "none") == 0);
@@ -1920,9 +1948,12 @@ static void test_mock_backend_and_errors(void) {
         CHECK(e->resolved_backend == ECH_BACKEND_NONE);
 
         g_mock_fail = 0;
+        g_mock_fail_activate = 0;
         err[0] = '\0';
         CHECK(ech_try_start_backend(e, ECH_BACKEND_OFFLINE, &g_mock_ops, err,
                                     sizeof(err)) == 0);
+        CHECK(g_mock_prepare_calls == 2);
+        CHECK(g_mock_activate_calls == 1);
         CHECK(err[0] == '\0');
         CHECK(e->caps.backend == ECH_BACKEND_OFFLINE);
         CHECK(strcmp(e->caps.backend_name, "mock") == 0);
@@ -1934,7 +1965,32 @@ static void test_mock_backend_and_errors(void) {
         CHECK(e->resolved_backend == ECH_BACKEND_OFFLINE);
         ech_destroy(e);
         CHECK(g_mock_stop_calls == 1);
+        CHECK(g_mock_dispose_calls == 1);
     }
+
+    /* Activation failure stops/disposes and rolls back caps. */
+    ech *a = ech_create(&cfg);
+    CHECK(a != NULL);
+    if (a) {
+        char err[64] = "unchanged";
+        g_mock_fail = 0;
+        g_mock_fail_activate = 1;
+        g_mock_prepare_calls = g_mock_activate_calls = 0;
+        g_mock_stop_calls = g_mock_dispose_calls = 0;
+        CHECK(ech_try_start_backend(a, ECH_BACKEND_OFFLINE, &g_mock_ops, err,
+                                    sizeof(err)) != 0);
+        CHECK(g_mock_prepare_calls == 1);
+        CHECK(g_mock_activate_calls == 1);
+        CHECK(g_mock_stop_calls == 1);
+        CHECK(g_mock_dispose_calls == 1);
+        CHECK(strcmp(err, "mock activate failure") == 0);
+        CHECK(a->caps.backend == ECH_BACKEND_NONE);
+        CHECK(a->ops == NULL);
+        CHECK(a->backend == NULL);
+        CHECK(a->voices == NULL);
+        ech_destroy(a);
+    }
+    g_mock_fail_activate = 0;
 
     /* Runtime error publication, stability, and play rejection. */
     ech *r = make_offline(2);
@@ -2067,6 +2123,445 @@ static void test_master_sanitize_and_process(void) {
     CHECK_NEAR(small[1], -1.0f, 1e-6);
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* Replaceable renderer contract: lifecycle, events, splitting, failure       */
+/* ------------------------------------------------------------------------- */
+
+typedef struct test_renderer_state {
+    int init_calls;
+    int process_calls;
+    int shutdown_calls;
+    uint32_t init_rate;
+    uint32_t init_buffer_frames;
+    uint32_t init_channels;
+    uint32_t init_format;
+    uint32_t init_max_voices;
+    uint32_t max_block;
+    uint32_t caps;
+    int fail_init;
+    int fail_at_call;
+
+    uint32_t calls_recorded;
+    uint32_t frames_seen[32];
+    uint64_t frame_index_seen[32];
+    uint64_t anchor_seen[32];
+    uint32_t event_count_seen[32];
+    uint32_t out_null_seen[32];
+    float master_gain_seen[32];
+    ech_listener listener_seen[32];
+
+    uint32_t events_total;
+    uint32_t event_types[64];
+    uint64_t event_sequences[64];
+    uint64_t event_timestamps[64];
+    uint32_t event_sizes[64];
+    unsigned char first_user_payload[8];
+    int saw_user_payload;
+} test_renderer_state;
+
+static int test_renderer_init(void *state, const ech_renderer_init *cfg,
+                              ech_renderer_info *info, char *err,
+                              size_t err_cap) {
+    test_renderer_state *st = (test_renderer_state *)state;
+    ++st->init_calls;
+    if (st->fail_init) {
+        if (err && err_cap) snprintf(err, err_cap, "recording init failed");
+        return -1;
+    }
+    st->init_rate = cfg->sample_rate;
+    st->init_buffer_frames = cfg->buffer_frames;
+    st->init_channels = cfg->channels;
+    st->init_format = cfg->format;
+    st->init_max_voices = cfg->max_voices;
+    info->max_block_frames = st->max_block;
+    info->preferred_block_frames =
+        st->max_block ? st->max_block : cfg->buffer_frames;
+    info->caps = st->caps;
+    return 0;
+}
+
+static int test_renderer_process(void *state, const ech_render_block *block) {
+    test_renderer_state *st = (test_renderer_state *)state;
+    ++st->process_calls;
+    if (st->fail_at_call != 0 && st->process_calls == st->fail_at_call) {
+        return -1;
+    }
+    const uint32_t call = st->calls_recorded;
+    if (call < 32u) {
+        st->frames_seen[call] = block->frames;
+        st->frame_index_seen[call] = block->frame_index;
+        st->anchor_seen[call] = block->anchor_ns;
+        st->event_count_seen[call] = block->event_count;
+        st->out_null_seen[call] = block->out == NULL ? 1u : 0u;
+        st->master_gain_seen[call] = block->master_gain;
+        st->listener_seen[call] = block->listener;
+        ++st->calls_recorded;
+    }
+    for (uint32_t i = 0; i < block->event_count; ++i) {
+        const ech_render_event *ev = &block->events[i];
+        const uint32_t e = st->events_total;
+        if (e < 64u) {
+            st->event_types[e] = ev->type;
+            st->event_sequences[e] = ev->sequence;
+            st->event_timestamps[e] = ev->timestamp_ns;
+            st->event_sizes[e] = ev->payload_size;
+        }
+        if (ev->type == 0x10001u && ev->payload_size <= 8u) {
+            memcpy(st->first_user_payload, ev->payload.bytes,
+                   ev->payload_size);
+            st->saw_user_payload = 1;
+        }
+        ++st->events_total;
+    }
+    if (block->frames == 0) return 0;
+    if (!block->out) return -1;
+    for (uint32_t i = 0; i < block->frames; ++i) {
+        float l = 0.25f;
+        float r = -0.25f;
+        if (i == 0) {
+            l = NAN;
+            r = 2.0f;
+        } else if (i == 1) {
+            l = -2.0f;
+            r = FLT_MIN / 4.0f;
+        }
+        block->out[(size_t)i * 2u] = l;
+        block->out[(size_t)i * 2u + 1u] = r;
+    }
+    return 0;
+}
+
+static void test_renderer_shutdown(void *state) {
+    test_renderer_state *st = (test_renderer_state *)state;
+    ++st->shutdown_calls;
+}
+
+static ech_renderer make_test_renderer(test_renderer_state *st,
+                                       const char *name) {
+    ech_renderer r;
+    memset(&r, 0, sizeof(r));
+    r.abi_version = ECH_RENDERER_ABI_VERSION;
+    r.name = name;
+    r.state = st;
+    r.init = test_renderer_init;
+    r.process = test_renderer_process;
+    r.shutdown = test_renderer_shutdown;
+    return r;
+}
+
+static void test_renderer_events_chunking_and_zero_drain(void) {
+    test_renderer_state st;
+    memset(&st, 0, sizeof(st));
+    st.max_block = 64;
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    ech_renderer r = make_test_renderer(&st, "recording");
+
+    ech_config cfg = ech_config_default();
+    cfg.backend = ECH_BACKEND_OFFLINE;
+    cfg.sample_rate = 48000;
+    cfg.buffer_frames = 256;
+    cfg.max_voices = 4;
+    ech *e = ech_create_with_renderer(&cfg, &r);
+    CHECK(e != NULL);
+    if (!e) return;
+
+    CHECK(st.init_calls == 1);
+    CHECK(st.process_calls == 0);
+    CHECK(st.shutdown_calls == 0);
+    CHECK(st.init_rate == 48000u);
+    CHECK(st.init_buffer_frames == 256u);
+    CHECK(st.init_channels == 2u);
+    CHECK(st.init_format == ECH_RENDER_FORMAT_F32_INTERLEAVED);
+    CHECK(st.init_max_voices == 4u);
+
+    const ech_renderer_info *info = ech_renderer_info_get(e);
+    CHECK(info != NULL);
+    if (info) {
+        CHECK(info->max_block_frames == 64u);
+        CHECK(info->preferred_block_frames == 64u);
+        CHECK(info->caps == ECH_RENDERER_CAP_PCM_SOURCES);
+    }
+    CHECK(ech_renderer_name(e) != NULL);
+    CHECK(strcmp(ech_renderer_name(e), "recording") == 0);
+    CHECK(ech_renderer_error(e) == NULL);
+
+    const unsigned char payload[4] = { 0x11, 0x22, 0x33, 0x44 };
+    CHECK(ech_post_render_event(e, ECH_RENDER_EVENT_PLAY, payload, 4, 1) ==
+          ECH_ERR_INVALID);
+    CHECK(ech_post_render_event(e, 0x10001u, payload,
+                                ECH_RENDER_EVENT_PAYLOAD_MAX + 1u, 0) ==
+          ECH_ERR_INVALID);
+    CHECK(ech_post_render_event(e, 0x10001u, NULL, 1, 0) == ECH_ERR_INVALID);
+    CHECK(ech_post_render_event(e, 0x10001u, payload, 4, 111) == ECH_OK);
+
+    const float impulse = 1.0f;
+    ech_pcm pcm = { &impulse, 1, 48000, 1, 0, 0, 0 };
+    ech_play_desc desc = plain_desc(&pcm);
+    desc.gain = 0.75f;
+    const ech_voice voice = ech_play(e, &desc, 0);
+    CHECK(voice != 0);
+    CHECK(ech_post_render_event(e, 0x10002u, NULL, 0, 222) == ECH_OK);
+    ech_set_master_gain(e, 0.5f);
+    ech_listener listener;
+    ech_listener_default(&listener);
+    listener.position.x = 3.0f;
+    ech_set_listener(e, &listener);
+
+    float out[150 * 2];
+    for (size_t i = 0; i < 300; ++i) out[i] = -99.0f;
+    alloc_guard_begin();
+    CHECK(ech_offline_render(e, out, 150, 1000000000ull) == ECH_OK);
+    CHECK(alloc_guard_end() == 0);
+
+    CHECK(st.process_calls == 3);
+    CHECK(st.calls_recorded == 3u);
+    CHECK(st.frames_seen[0] == 64u && st.frames_seen[1] == 64u &&
+          st.frames_seen[2] == 22u);
+    CHECK(st.frame_index_seen[0] == 0u &&
+          st.frame_index_seen[1] == 64u &&
+          st.frame_index_seen[2] == 128u);
+    CHECK(st.anchor_seen[0] == 1000000000ull);
+    CHECK(st.anchor_seen[1] == 1000000000ull + 1333333ull);
+    CHECK(st.anchor_seen[2] == 1000000000ull + 2666666ull);
+    CHECK(st.event_count_seen[0] == 3u);
+    CHECK(st.event_count_seen[1] == 0u &&
+          st.event_count_seen[2] == 0u);
+    CHECK(st.out_null_seen[0] == 0u);
+    CHECK_NEAR(st.master_gain_seen[0], 0.5f, 1e-6);
+    CHECK_NEAR(st.listener_seen[0].position.x, 3.0f, 1e-6);
+
+    CHECK(st.events_total == 3u);
+    CHECK(st.event_types[0] == 0x10001u);
+    CHECK(st.event_types[1] == ECH_RENDER_EVENT_PLAY);
+    CHECK(st.event_types[2] == 0x10002u);
+    CHECK(st.event_sequences[0] < st.event_sequences[1] &&
+          st.event_sequences[1] < st.event_sequences[2]);
+    CHECK(st.event_timestamps[0] == 111u);
+    CHECK(st.event_timestamps[1] == 0u);
+    CHECK(st.event_timestamps[2] == 222u);
+    CHECK(st.event_sizes[0] == 4u);
+    CHECK(st.saw_user_payload &&
+          memcmp(st.first_user_payload, payload, 4) == 0);
+
+    /* Final output guard is finite, clamped, subnormal-flushed, idempotent. */
+    CHECK(out[0] == 0.0f);
+    CHECK_NEAR(out[1], 1.0f, 1e-6);
+    CHECK_NEAR(out[2], -1.0f, 1e-6);
+    CHECK(out[3] == 0.0f);
+    for (size_t i = 4; i < 300; ++i) {
+        CHECK(isfinite(out[i]));
+        CHECK(fabsf(out[i]) <= 1.0f);
+    }
+
+    /* Zero frames drains events with a null output and no timeline advance. */
+    CHECK(ech_post_render_event(e, 0x10003u, NULL, 0, 333) == ECH_OK);
+    float sentinel[4] = { 7.0f, 8.0f, 9.0f, 10.0f };
+    alloc_guard_begin();
+    CHECK(ech_offline_render(e, sentinel, 0, 5000000000ull) == ECH_OK);
+    CHECK(alloc_guard_end() == 0);
+    CHECK(st.process_calls == 4);
+    CHECK(st.frames_seen[3] == 0u);
+    CHECK(st.frame_index_seen[3] == 150u);
+    CHECK(st.anchor_seen[3] == 5000000000ull);
+    CHECK(st.out_null_seen[3] == 1u);
+    CHECK(st.event_count_seen[3] == 1u);
+    CHECK(st.events_total == 4u);
+    CHECK(st.event_types[3] == 0x10003u);
+    CHECK(sentinel[0] == 7.0f && sentinel[1] == 8.0f &&
+          sentinel[2] == 9.0f && sentinel[3] == 10.0f);
+
+    CHECK(ech_update_voice(e, voice, &(ech_voice_update){
+              .flags = ECH_UPDATE_GAIN, .gain = 0.5f }) == ECH_OK);
+    CHECK(ech_stop(e, voice) == ECH_OK);
+    CHECK(ech_offline_render(e, sentinel, 0, 6000000000ull) == ECH_OK);
+    CHECK(st.process_calls == 5);
+    CHECK(st.frame_index_seen[4] == 150u);
+    CHECK(st.events_total == 6u);
+    CHECK(st.event_types[4] == ECH_RENDER_EVENT_UPDATE_VOICE);
+    CHECK(st.event_types[5] == ECH_RENDER_EVENT_STOP);
+
+    float tail[10 * 2];
+    CHECK(ech_offline_render(e, tail, 10, 6000000000ull) == ECH_OK);
+    CHECK(st.process_calls == 6);
+    CHECK(st.frames_seen[5] == 10u);
+    CHECK(st.frame_index_seen[5] == 150u);
+    CHECK(st.anchor_seen[5] == 6000000000ull);
+    CHECK(st.event_count_seen[5] == 0u);
+
+    ech_destroy(e);
+    CHECK(st.shutdown_calls == 1);
+    CHECK(st.process_calls == 6);
+}
+
+static void test_renderer_without_pcm_capability(void) {
+    test_renderer_state st;
+    memset(&st, 0, sizeof(st));
+    st.max_block = 0;
+    st.caps = 0;
+    ech_renderer r = make_test_renderer(&st, "events-only");
+
+    ech_config cfg = ech_config_default();
+    cfg.backend = ECH_BACKEND_OFFLINE;
+    cfg.max_voices = 2;
+    ech *e = ech_create_with_renderer(&cfg, &r);
+    CHECK(e != NULL);
+    if (!e) return;
+
+    const float impulse = 1.0f;
+    ech_pcm pcm = { &impulse, 1, 48000, 1, 0, 0, 0 };
+    ech_play_desc desc = plain_desc(&pcm);
+    CHECK(ech_play(e, &desc, 0) == 0);
+    CHECK(ech_stop(e, 1) == ECH_ERR_UNSUPPORTED);
+    CHECK(ech_stop_all(e) == ECH_ERR_UNSUPPORTED);
+    ech_voice_update upd;
+    memset(&upd, 0, sizeof(upd));
+    upd.flags = ECH_UPDATE_GAIN;
+    upd.gain = 0.5f;
+    CHECK(ech_update_voice(e, 1, &upd) == ECH_ERR_UNSUPPORTED);
+    CHECK(ech_post_render_event(e, 0x10010u, NULL, 0, 0) == ECH_OK);
+
+    float out[8];
+    CHECK(ech_offline_render(e, out, 4, 1234) == ECH_OK);
+    CHECK(st.process_calls == 1);
+    CHECK(st.frames_seen[0] == 4u);
+    CHECK(st.event_count_seen[0] == 1u);
+    CHECK(st.event_types[0] == 0x10010u);
+    CHECK(out[0] == 0.0f && out[1] == 1.0f);
+    CHECK(out[2] == -1.0f && out[3] == 0.0f);
+    ech_destroy(e);
+    CHECK(st.shutdown_calls == 1);
+}
+
+static void test_renderer_init_and_process_failures(void) {
+    /* Invalid descriptors are rejected before any backend starts. */
+    test_renderer_state badst;
+    memset(&badst, 0, sizeof(badst));
+    ech_renderer bad = make_test_renderer(&badst, "bad");
+    bad.abi_version = 99;
+    ech_config cfg = ech_config_default();
+    cfg.backend = ECH_BACKEND_OFFLINE;
+    CHECK(ech_create_with_renderer(&cfg, &bad) == NULL);
+    CHECK(badst.init_calls == 0);
+    bad = make_test_renderer(&badst, "bad");
+    bad.process = NULL;
+    CHECK(ech_create_with_renderer(&cfg, &bad) == NULL);
+    CHECK(badst.init_calls == 0);
+
+    /* Renderer init failure rejects creation and does not call shutdown. */
+    test_renderer_state failinit;
+    memset(&failinit, 0, sizeof(failinit));
+    failinit.fail_init = 1;
+    ech_renderer ri = make_test_renderer(&failinit, "fail-init");
+    CHECK(ech_create_with_renderer(&cfg, &ri) == NULL);
+    CHECK(failinit.init_calls == 1);
+    CHECK(failinit.shutdown_calls == 0);
+
+    /* Runtime process failure latches, silences, and stops further calls. */
+    const float impulse = 1.0f;
+    ech_pcm pcm = { &impulse, 1, 48000, 1, 0, 0, 0 };
+    ech_play_desc desc = plain_desc(&pcm);
+
+    test_renderer_state failproc;
+    memset(&failproc, 0, sizeof(failproc));
+    failproc.max_block = 32;
+    failproc.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    failproc.fail_at_call = 2;
+    ech_renderer rp = make_test_renderer(&failproc, "fail-process");
+    ech *e = ech_create_with_renderer(&cfg, &rp);
+    CHECK(e != NULL);
+    if (!e) return;
+    float out[100 * 2];
+    for (size_t i = 0; i < 200; ++i) out[i] = 5.0f;
+    CHECK(ech_offline_render(e, out, 100, 0) == ECH_ERR_UNSUPPORTED);
+    CHECK(failproc.process_calls == 2);
+    for (size_t i = 0; i < 200; ++i) CHECK(out[i] == 0.0f);
+    const char *err = ech_renderer_error(e);
+    CHECK(err != NULL);
+    if (err) CHECK(strcmp(err, "renderer: process failed") == 0);
+    CHECK(ech_backend_error(e) == NULL);
+    for (size_t i = 0; i < 200; ++i) out[i] = 5.0f;
+    CHECK(ech_offline_render(e, out, 100, 0) == ECH_ERR_UNSUPPORTED);
+    CHECK(failproc.process_calls == 2);
+    for (size_t i = 0; i < 200; ++i) CHECK(out[i] == 0.0f);
+    CHECK(ech_renderer_error(e) == err);
+    /* A latched failure rejects new producer commands/events. */
+    CHECK(ech_play(e, &desc, 0) == 0);
+    CHECK(ech_post_render_event(e, 0x10020u, NULL, 0, 0) ==
+          ECH_ERR_UNSUPPORTED);
+    CHECK(ech_stop(e, 1) == ECH_ERR_UNSUPPORTED);
+    CHECK(ech_stop_all(e) == ECH_ERR_UNSUPPORTED);
+    ech_voice_update upd;
+    memset(&upd, 0, sizeof(upd));
+    upd.flags = ECH_UPDATE_GAIN;
+    upd.gain = 0.5f;
+    CHECK(ech_update_voice(e, 1, &upd) == ECH_ERR_UNSUPPORTED);
+    ech_destroy(e);
+    CHECK(failproc.shutdown_calls == 1);
+    CHECK(failproc.process_calls == 2);
+}
+
+static void test_synthetic_8khz_engine(void) {
+    /* Custom renderer at minimum rate with chunking and exact 8 kHz anchors. */
+    test_renderer_state st;
+    memset(&st, 0, sizeof(st));
+    st.max_block = 8;
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    ech_renderer r = make_test_renderer(&st, "recording-8k");
+
+    ech_config cfg = ech_config_default();
+    cfg.backend = ECH_BACKEND_OFFLINE;
+    cfg.sample_rate = 8000;
+    cfg.buffer_frames = 32;
+    cfg.max_voices = 8;
+    ech *e = ech_create_with_renderer(&cfg, &r);
+    CHECK(e != NULL);
+    if (e) {
+        CHECK(st.init_rate == 8000u);
+        CHECK(st.init_buffer_frames == 32u);
+        CHECK(st.init_max_voices == 8u);
+        const unsigned char payload = 7u;
+        CHECK(ech_post_render_event(e, 0x10070u, &payload, 1, 0) == ECH_OK);
+        float out[20 * 2];
+        const uint64_t base = 5000000000ull;
+        CHECK(ech_offline_render(e, out, 20, base) == ECH_OK);
+        CHECK(st.process_calls == 3);
+        CHECK(st.frames_seen[0] == 8u && st.frames_seen[1] == 8u &&
+              st.frames_seen[2] == 4u);
+        CHECK(st.frame_index_seen[0] == 0u &&
+              st.frame_index_seen[1] == 8u &&
+              st.frame_index_seen[2] == 16u);
+        CHECK(st.anchor_seen[0] == base);
+        CHECK(st.anchor_seen[1] == base + 1000000ull);
+        CHECK(st.anchor_seen[2] == base + 2000000ull);
+        CHECK(st.event_count_seen[0] == 1u &&
+              st.event_count_seen[1] == 0u &&
+              st.event_count_seen[2] == 0u);
+        CHECK(st.events_total == 1u && st.event_types[0] == 0x10070u);
+        ech_destroy(e);
+        CHECK(st.shutdown_calls == 1);
+    }
+
+    /* Built-in default renderer also starts and renders at 8 kHz. */
+    ech *d = ech_create(&cfg);
+    CHECK(d != NULL);
+    if (d) {
+        const ech_capabilities *caps = ech_capabilities_get(d);
+        CHECK(caps != NULL && caps->sample_rate == 8000u &&
+              caps->buffer_frames == 32u);
+        const float one = 1.0f;
+        ech_pcm pcm = { &one, 1, 8000, 1, 1, 0, 0 };
+        ech_play_desc desc = plain_desc(&pcm);
+        CHECK(ech_play(d, &desc, 0) != 0);
+        float out[8 * 2];
+        for (size_t i = 0; i < 16; ++i) out[i] = 9.0f;
+        CHECK(ech_offline_render(d, out, 8, 1000) == ECH_OK);
+        CHECK(out[0] > 0.1f && out[1] > 0.1f);
+        for (size_t i = 0; i < 16; ++i) CHECK(isfinite(out[i]));
+        ech_destroy(d);
+    }
+}
+
 int main(void) {
     test_time_math();
     test_cmd_ring_basic();
@@ -2095,6 +2590,10 @@ int main(void) {
     test_mock_backend_and_errors();
     test_error_publication_thread();
     test_master_sanitize_and_process();
+    test_renderer_events_chunking_and_zero_drain();
+    test_renderer_without_pcm_capability();
+    test_renderer_init_and_process_failures();
+    test_synthetic_8khz_engine();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

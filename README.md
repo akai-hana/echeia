@@ -32,6 +32,17 @@ applications can run silently instead of failing to start. Invalid
 configuration, an uncompiled explicit backend, and allocation failure still
 return `NULL`.
 
+Echeia 1.1 also separates the output **transport** from a single replaceable
+**renderer**. The transport owns backend lifecycle, the real-time clock and
+anchors, the bounded SPSC event queue, listener snapshots, block splitting, and
+the final output guard. The built-in default renderer owns the existing 1.x
+voice mixer, spatializer, and master stage, so existing applications keep their
+behavior unchanged. Applications can instead supply a custom `ech_renderer`
+through the additive `include/echeia_renderer.h` API; renderer diagnostics are
+reported separately through `ech_renderer_error()`. The core has no Steam Audio
+dependency: a Steam Audio adapter, if used, is an external optional module
+implementing this contract.
+
 > [!NOTE]
 > Echeia hasn't been extensively tested on platforms other than Linux, and the \
 > ALSA backend still needs verification on real audio hardware. \
@@ -58,6 +69,9 @@ Echeia is guided by these principles:
 - **Lightweight and real-time capable:** allocate persistent state during
   creation, keep rendering allocation-free and free of blocking or unbounded
   work, and keep spatial/mixing behavior deterministic and testable.
+- **Replaceable renderer seam:** keep one active renderer behind a small C
+  contract while preserving the default 1.x mixer, diagnostics, and offline
+  determinism; optional spatial or synthesis backends live outside core.
 - **Accurate living documentation:** update tests and docs with behavior
   changes, and record intentional limitations instead of stale claims.
 
@@ -72,6 +86,7 @@ documentation accordingly.
 - [Overview](#overview)
 - [Principles](#principles)
 - [Features](#features)
+- [Renderer seam and custom renderers](#renderer-seam-and-custom-renderers)
 - [Known issues and limitations](#known-issues-and-limitations)
 - [Build](#build)
 - [Usage](#usage)
@@ -94,6 +109,24 @@ documentation accordingly.
 - Lock-free single-producer/single-consumer (SPSC) command ring holding 2048
   POD commands (`PLAY`, `STOP`, `STOP_ALL`, `UPDATE_VOICE`). Overflow is
   counted by `ech_dropped_commands` instead of blocking the producer thread.
+- Transport/renderer architecture: the transport owns device timing, lifecycle,
+  bounded event delivery, block splitting, and final output sanitization; the
+  single active renderer owns the complete per-block mix. The built-in default
+  renderer runs the legacy voice/mixer/spatializer path without double
+  processing when a custom renderer is selected.
+- Renderer ABI in `echeia_renderer.h`: renderer init/info/process/shutdown
+  callbacks, negotiated format metadata, block limits, listener/master-gain
+  snapshots, core PCM-source events, and user/renderer events (opaque payloads
+  up to 128 bytes). No live renderer switching is supported; recreate the
+  engine to change renderers.
+- Bounded block transport: large backend periods are split at the renderer's
+  `max_block_frames`; `frame_index` and `anchor_ns` advance sample-accurately
+  across chunks, events are delivered once on the first chunk, and a
+  zero-frame call drains events with `out == NULL` without advancing the
+  timeline.
+- Final output guard after every renderer chunk: non-finite values become zero,
+  denormals are flushed, and samples clamp to `[-1, 1]`; renderer failures latch,
+  zero the output, and remain diagnosable without blocking destroy.
 - Lock-free triple-buffered listener snapshot holding an orthonormalized
   position/forward/up basis; the audio side derives the right vector.
 - Monotonic nanosecond timestamps (`ech_now_ns`). A future play timestamp
@@ -134,6 +167,51 @@ documentation accordingly.
 | `ECH_BACKEND_COREAUDIO` | macOS | Default-output AudioUnit render callback (HAL output unit for an explicit `AudioDeviceID`); reports requested rate/period caps |
 | `ECH_BACKEND_NONE` | Any | Silent fallback handle with `unavailable_reason` when no backend starts; `ech_backend_error()` stays `NULL` for a deliberate `NONE` |
 
+## Renderer seam and custom renderers
+
+The renderer contract is intentionally small and C-only. A renderer descriptor
+contains an ABI version, a name, caller-owned opaque state, and three callbacks:
+
+- `init(state, cfg, info, err, err_cap)` runs on the owner thread after backend
+  negotiation and before backend activation. It checks `cfg->sample_rate`,
+  `cfg->buffer_frames`, stereo float32 format, and `max_voices`, allocates all
+  persistent resources, and reports `info->max_block_frames` (0 means unlimited),
+  `preferred_block_frames`, and capability bits.
+- `process(state, block)` runs only on the active backend render thread (or the
+  OFFLINE render caller). It must be allocation-free, lock-free, I/O-free,
+  logging-free, and bounded. `block->out` is interleaved stereo float32 with
+  `frames * 2` samples, or `NULL` when `frames == 0`.
+- `shutdown(state)` runs on the owner thread only after the backend has stopped
+  and joined its callback thread. Echeia never frees the caller-owned `state`.
+
+`ech_create_with_renderer()` selects a custom renderer and copies its descriptor.
+Passing `NULL` selects the built-in default renderer, equivalent to
+`ech_create()`. `ech_play`, `ech_stop`, `ech_stop_all`, and `ech_update_voice`
+continue to use the same legacy calls; Echeia converts them to core renderer
+events. A custom renderer receives those core events only if it advertises
+`ECH_RENDERER_CAP_PCM_SOURCES`; otherwise legacy playback commands return
+`0`/`ECH_ERR_UNSUPPORTED` without enqueueing. Custom renderers can also receive
+application events posted with `ech_post_render_event()` (types at or above
+`ECH_RENDER_EVENT_USER_MIN`, payload at most 128 bytes).
+
+Renderer lifecycle, failure, and diagnostic rules:
+
+- `init` must succeed before the backend is activated. Failure rejects creation
+  with `NULL`; no callback thread is started and `shutdown` is not called.
+- A nonzero `process` return latches a renderer failure: the current and future
+  output blocks are silenced, further `process` calls stop, new commands and
+  events are rejected, `ech_renderer_error()` returns a stable diagnostic, and
+  `ech_destroy()` remains safe. Backend errors remain separate via
+  `ech_backend_error()`.
+- `ech_renderer_info_get()`, `ech_renderer_name()`, and
+  `ech_renderer_error()` expose active renderer metadata safely; they return
+  `NULL` when no renderer is active or before an error is published.
+- A minimal compilable custom-renderer example lives in
+  `examples/custom_renderer.c` and is built by top-level CMake builds as
+  `echeia_custom_renderer_example`. The Zig binding exposes the same seam via
+  `createWithRenderer`, `postRenderEvent`, `rendererInfo`, `rendererName`, and
+  `rendererError`.
+
 ## Known issues and limitations
 
 **Platform testing**
@@ -147,6 +225,25 @@ documentation accordingly.
   verified on real hardware. Testers and PRs are very welcome.
 - The macOS backend relies on the system AudioToolbox, CoreAudio, and
   CoreFoundation frameworks; no third-party libraries are needed.
+
+**Renderer seam status**
+
+- The renderer seam, event transport, block splitting, output guard, default
+  renderer compatibility, and failure rollback are validated with C/Zig tests
+  and the OFFLINE backend. Hardware timing remains subject to the platform
+  backend testing notes below.
+- Steam Audio is **not bundled or linked** by Echeia core. The renderer contract
+  is the intended integration point for an external optional Steam Audio
+  adapter, but that adapter prototype and full Steam Audio path validation are
+  pending outside this repository. No `IPL*` types or Steam Audio SDK headers
+  appear in Echeia's public headers.
+- There is no live renderer swap, dynamic graph API, or hot reload. Select the
+  renderer before creation; to change renderers or quality presets, destroy and
+  recreate the engine.
+- Custom renderers are responsible for their own resource budgets and
+  real-time safety. Echeia validates the descriptor/lifecycle and guards final
+  output, but cannot enforce a renderer's internal allocation, locking, or
+  latency behavior.
 
 **PCM ownership and API scope**
 
@@ -172,7 +269,7 @@ documentation accordingly.
 - Voice ids are monotonic 64-bit values starting at 1; 0 is invalid. In
   practice ids are not reused, but if the 64-bit counter wraps, ids resume at
   1 and skip 0.
-- Current release: 1.0.0. The 1.x public API is stable; incompatible API
+- Current release: 1.1.0. The 1.x public API is stable; incompatible API
   changes require a new major version.
 
 **Backend limitations**
@@ -242,11 +339,12 @@ add_subdirectory(echeia)
 target_link_libraries(your_app PRIVATE echeia::echeia)
 ```
 
-Tests are built only when Echeia is the top-level project; set
-`ECHEIA_BUILD_TESTS` to override.
+Tests and the custom-renderer example are built when Echeia is the top-level
+project; set `ECHEIA_BUILD_TESTS` or `ECHEIA_BUILD_EXAMPLES` to override.
 
-To install the static library, header, CMake package config, pkg-config file,
-`LICENSE`, `README.md`, and the `echeia(3)` manual page:
+To install the static library, public headers (`echeia.h` and
+`echeia_renderer.h`), CMake package config, pkg-config file, `LICENSE`,
+`README.md`, and the `echeia(3)` manual page:
 
 ```sh
 cmake --install build --prefix /usr/local
@@ -317,9 +415,11 @@ exe.root_module.addImport("echeia", echeia_dep.module("echeia"));
 ```
 
 The module includes the C core and target-appropriate platform backend through
-its static library and exposes the translated C header as
-`@import("echeia").c`. The binding also exposes type aliases, backend and
-update constants, version constants, and thin wrappers around the C API.
+its static library and exposes the translated C headers as
+`@import("echeia").c`. The binding also exposes type aliases, backend,
+update, and renderer constants, version constants, and thin wrappers around the
+C API, including `createWithRenderer`, `postRenderEvent`, `rendererInfo`,
+`rendererName`, and `rendererError`.
 
 ## Usage
 
@@ -468,18 +568,67 @@ pub fn main() !void {
 }
 ```
 
+### Custom renderer
+
+```c
+#include <echeia.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct my_renderer {
+    float phase;
+} my_renderer;
+
+static int my_init(void *state, const ech_renderer_init *cfg,
+                   ech_renderer_info *info, char *err, size_t err_cap) {
+    my_renderer *r = state;
+    if (cfg->channels != 2 || cfg->format != ECH_RENDER_FORMAT_F32_INTERLEAVED) {
+        if (err && err_cap) snprintf(err, err_cap, "unsupported format");
+        return -1;
+    }
+    r->phase = 0.0f;
+    info->max_block_frames = 64; /* transport splits larger periods */
+    info->preferred_block_frames = cfg->buffer_frames;
+    info->caps = ECH_RENDERER_CAP_PCM_SOURCES; /* accept ech_play events */
+    return 0;
+}
+
+static int my_process(void *state, const ech_render_block *block) {
+    my_renderer *r = state;
+    if (block->frames == 0) return 0; /* event drain only */
+    for (uint32_t i = 0; i < block->frames; ++i) {
+        const float v = r->phase < 0.5f ? 0.05f : -0.05f;
+        block->out[i * 2] = v;
+        block->out[i * 2 + 1] = v;
+        r->phase += 440.0f / 48000.0f;
+        if (r->phase >= 1.0f) r->phase -= 1.0f;
+    }
+    return 0;
+}
+
+static void my_shutdown(void *state) { (void)state; }
+
+/* Build the descriptor on the owner thread and keep state alive until
+ * ech_destroy(engine) returns. */
+```
+
+The complete compilable version, including engine creation, event posting,
+offline rendering, and diagnostics, is in
+[`examples/custom_renderer.c`](examples/custom_renderer.c). In Zig, pass a
+`*const echeia.RenderRenderer` to `echeia.createWithRenderer(&cfg, &renderer)`.
+
 ## Behavior
 
 ### Threading and lifetime
 
 | Operation | Thread | Behavior |
 |---|---|---|
-| `ech_create`, `ech_destroy` | One owner thread, startup/shutdown | Opens/starts or tears down the backend, allocates all persistent state; do not call concurrently with any other operation |
-| `ech_play`, `ech_stop`, `ech_stop_all`, `ech_update_voice`, `ech_set_listener` | One producer (application/simulation) thread | Enqueue POD commands into the lock-free SPSC ring or publish a listener snapshot; never block on the audio thread |
+| `ech_create`, `ech_create_with_renderer`, `ech_destroy` | One owner thread, startup/shutdown | Runs backend prepare/activate/stop/dispose and renderer init/shutdown in order, allocates persistent state, and tears down safely; do not call concurrently with any other operation |
+| `ech_play`, `ech_stop`, `ech_stop_all`, `ech_update_voice`, `ech_post_render_event`, `ech_set_listener` | One producer (application/simulation) thread | Enqueue bounded POD events into the lock-free SPSC ring or publish a listener snapshot; never block on the audio thread |
 | `ech_set_master_gain` | Any thread | Atomic scalar, sanitized to `[0, 8]` with NaN -> 1 |
-| `ech_capabilities_get`, `ech_master_gain`, `ech_dropped_commands`, `ech_dropped_voices`, `ech_backend_error`, `ech_now_ns` | Any thread | Read-only queries / clock |
-| Backend audio callback/thread | Real-time render thread | Drains up to 256 commands, snapshots state, and calls the preallocated mixer; no allocation, locks, I/O, or logging |
-| `ech_offline_render` | One render thread (not concurrent with `destroy`) | Runs the same mixer core synchronously into caller-provided stereo float32 output |
+| `ech_capabilities_get`, `ech_master_gain`, `ech_dropped_commands`, `ech_dropped_voices`, `ech_backend_error`, `ech_renderer_info_get`, `ech_renderer_name`, `ech_renderer_error`, `ech_now_ns` | Any thread | Read-only queries / clock |
+| Backend audio callback/thread | Real-time render thread | Drains up to 256 events, reads listener/master snapshots, and invokes the single active renderer in chunks; no allocation, locks, I/O, or logging |
+| `ech_offline_render` | One render thread (not concurrent with `destroy`) | Runs the same transport and renderer seam synchronously into caller-provided stereo float32 output |
 
 ### Commands, voices, and timing
 
@@ -522,6 +671,34 @@ pub fn main() !void {
   for `frames > 1048576`, and `ECH_ERR_UNSUPPORTED` for a non-`OFFLINE`
   engine.
 
+### Renderer events, chunking, and final guard
+
+- All playback commands and public renderer events use the same bounded SPSC
+  event ring. Core event types are `PLAY`, `STOP`, `STOP_ALL`, and
+  `UPDATE_VOICE`; user renderer events start at `ECH_RENDER_EVENT_USER_MIN`.
+  Each event carries a type, payload size, monotonic timestamp, and monotonic
+  sequence number (wrap skips zero). The ring holds 2048 events, drains at most
+  256 per render call, and drops (counted by `ech_dropped_commands`) rather
+  than blocking when full. Payloads are limited to 128 bytes.
+- A render call drains events once and delivers them to the first renderer
+  chunk (`block->events`, `block->event_count`); later chunks in the same call
+  receive an empty event list. The renderer block also carries the current
+  listener snapshot, sanitized `master_gain`, absolute `frame_index`, and
+  `anchor_ns` for that chunk's first output frame.
+- When a backend requests more frames than `info->max_block_frames` (nonzero),
+  the transport splits the period into contiguous chunks no larger than that
+  limit. `frame_index` advances by rendered frames, and each chunk's
+  `anchor_ns` is offset by the exact frame count at the effective sample rate.
+- A zero-frame render drains events and calls `process` with `frames == 0` and
+  `out == NULL`; the output pointer is untouched and the timeline does not
+  advance. On OFFLINE, `ech_offline_render` still requires a non-NULL output
+  pointer.
+- After each successful chunk, the transport applies the final output guard:
+  non-finite values become zero, subnormals are flushed, and values are clamped
+  to `[-1, 1]`. The default renderer also applies the legacy master gain and
+  limiter behavior before this guard; custom renderers receive the sanitized
+  master gain and write directly into the guarded output.
+
 ### Backend capabilities, devices, and errors
 
 - `ech_capabilities_get()` returns immutable metadata valid until
@@ -544,7 +721,16 @@ pub fn main() !void {
   backend failure it returns the first published message, remains valid until
   `ech_destroy()`, and is safe to read from any thread. Runtime failure keeps
   capability metadata for the selected backend, stops playback acceptance
-  (`ech_play` returns 0), and leaves queries and `ech_destroy` safe.
+  (`ech_play` returns 0), and leaves queries and `ech_destroy` safe. Renderer
+  failures are separate: `ech_renderer_error()` becomes non-NULL, output is
+  silenced, and new producer commands/events are rejected with
+  `0`/`ECH_ERR_UNSUPPORTED`.
+- `ech_create_with_renderer()` validates the renderer descriptor and calls its
+  `init` before activating the backend. Invalid descriptors, unsupported
+  format/ABI, or `init` failure return `NULL` without starting callback
+  threads. Backend prepare/activate failures still follow the normal
+  `NONE` fallback path and roll back partially initialized state; renderer
+  shutdown runs only if the backend was started and stopped.
 - Device string semantics:
 
 | Backend | `config.device` |
@@ -600,7 +786,8 @@ pub fn main() !void {
   them can still play, and do not free them before `ech_destroy()`.
 - **Build integration**: identifiers use the `ech_`/`ECH_` prefix, sources and
   build files use SPDX MPL-2.0 headers, and C builds are C11 with warnings
-  enabled.
+  enabled. Public headers are `echeia.h` and the additive
+  `echeia_renderer.h`; optional adapters link only the public ABI.
 
 ## Contributing
 
@@ -608,7 +795,8 @@ Issues, bug reports, and pull requests are welcome, especially hardware test
 results for ALSA, Windows WASAPI, and macOS CoreAudio. When contributing:
 
 - Keep the real-time audio path allocation-free, lock-free, non-blocking, and
-  free of I/O or logging, with bounded per-block work.
+  free of I/O or logging, with bounded per-block work; custom renderers must
+  uphold the same contract inside `process`.
 - Keep public API changes consistent with the `ech_`/`ECH_` naming and C11
   header style, and update tests and docs together.
 - Run the C and Zig test suites before opening a PR:

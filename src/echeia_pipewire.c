@@ -60,7 +60,8 @@ typedef struct ech_pipewire_state {
 
     _Atomic int stopping;
     _Atomic int failed;
-    _Atomic int active; /* success committed: report runtime errors to engine */
+    _Atomic int active; /* activated: process may render and errors publish */
+    int loop_stopped;
     int ready;
     char error[ECH_REASON_CAPACITY];
 
@@ -142,6 +143,7 @@ static void pw_on_process(void *userdata) {
     ech_pipewire_state *st = (ech_pipewire_state *)userdata;
     if (atomic_load_explicit(&st->stopping, memory_order_acquire)) return;
     if (atomic_load_explicit(&st->failed, memory_order_acquire)) return;
+    if (!atomic_load_explicit(&st->active, memory_order_acquire)) return;
 
     struct pw_buffer *buffer = pw_stream_dequeue_buffer(st->stream);
     if (!buffer) return;
@@ -212,34 +214,24 @@ static const struct pw_stream_events ech_pw_stream_events = {
     .process = pw_on_process,
 };
 
-static void pw_cleanup(ech_pipewire_state *st) {
-    if (st->loop) {
-        pw_thread_loop_lock(st->loop);
-        if (st->stream) {
-            pw_stream_disconnect(st->stream);
-            pw_stream_destroy(st->stream);
-            st->stream = NULL;
-        }
-        if (st->core) {
-            pw_core_disconnect(st->core);
-            st->core = NULL;
-        }
-        pw_thread_loop_unlock(st->loop);
-        pw_thread_loop_stop(st->loop);
+static void pw_release_stream(ech_pipewire_state *st) {
+    if (!st || !st->loop || st->loop_stopped) return;
+    pw_thread_loop_lock(st->loop);
+    if (st->stream) {
+        pw_stream_disconnect(st->stream);
+        pw_stream_destroy(st->stream);
+        st->stream = NULL;
     }
-    if (st->context) {
-        pw_context_destroy(st->context);
-        st->context = NULL;
+    if (st->core) {
+        pw_core_disconnect(st->core);
+        st->core = NULL;
     }
-    if (st->loop) {
-        pw_thread_loop_destroy(st->loop);
-        st->loop = NULL;
-    }
-    ech_pw_global_release();
-    free(st);
+    pw_thread_loop_unlock(st->loop);
+    pw_thread_loop_stop(st->loop);
+    st->loop_stopped = 1;
 }
 
-static int pw_start(ech *engine, char *err, size_t err_cap) {
+static int pw_prepare(ech *engine, char *err, size_t err_cap) {
     ech_pipewire_state *st = (ech_pipewire_state *)calloc(1, sizeof(*st));
     if (!st) {
         if (err && err_cap) snprintf(err, err_cap, "pipewire: out of memory");
@@ -395,9 +387,22 @@ done:
         free(st);
         return -1;
     }
-    atomic_store_explicit(&st->active, 1, memory_order_release);
     pw_thread_loop_unlock(st->loop);
     engine->backend = st;
+    return 0;
+}
+
+static int pw_activate(ech *engine, char *err, size_t err_cap) {
+    ech_pipewire_state *st = (ech_pipewire_state *)engine->backend;
+    if (!st) return -1;
+    if (atomic_load_explicit(&st->failed, memory_order_acquire)) {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "%s",
+                     st->error[0] ? st->error : "pipewire: stream failed");
+        }
+        return -1;
+    }
+    atomic_store_explicit(&st->active, 1, memory_order_seq_cst);
     return 0;
 }
 
@@ -405,14 +410,35 @@ static void pw_stop(ech *engine) {
     ech_pipewire_state *st = (ech_pipewire_state *)engine->backend;
     if (!st) return;
     atomic_store_explicit(&st->stopping, 1, memory_order_release);
+    atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
+    pw_release_stream(st);
+}
+
+static void pw_dispose(ech *engine) {
+    ech_pipewire_state *st = (ech_pipewire_state *)engine->backend;
+    if (!st) return;
     engine->backend = NULL;
-    pw_cleanup(st);
+    atomic_store_explicit(&st->stopping, 1, memory_order_release);
+    atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
+    pw_release_stream(st);
+    if (st->context) {
+        pw_context_destroy(st->context);
+        st->context = NULL;
+    }
+    if (st->loop) {
+        pw_thread_loop_destroy(st->loop);
+        st->loop = NULL;
+    }
+    ech_pw_global_release();
+    free(st);
 }
 
 const ech_backend_ops ech_pipewire_ops = {
     "pipewire",
-    pw_start,
+    pw_prepare,
+    pw_activate,
     pw_stop,
+    pw_dispose,
 };
 
 #endif /* __linux__ && ECHEIA_HAS_PIPEWIRE */

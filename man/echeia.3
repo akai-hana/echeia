@@ -1,17 +1,23 @@
 .\" SPDX-License-Identifier: MPL-2.0
-.TH ECHEIA 3 "2026-12-26" "Echeia 1.0.0" "Library Functions"
+.TH ECHEIA 3 "2026-12-26" "Echeia 1.1.0" "Library Functions"
 .SH NAME
 echeia \- lightweight real-time audio engine for interactive applications
 .SH SYNOPSIS
 .nf
 #include <echeia.h>
+#include <echeia_renderer.h>
 .PP
 ech_config ech_config_default(void);
 ech_play_desc ech_play_desc_default(void);
 ech *ech_create(const ech_config *config);
+ech *ech_create_with_renderer(const ech_config *config,
+                              const ech_renderer *renderer);
 void ech_destroy(ech *engine);
 const ech_capabilities *ech_capabilities_get(const ech *engine);
 const char *ech_backend_error(const ech *engine);
+const ech_renderer_info *ech_renderer_info_get(const ech *engine);
+const char *ech_renderer_name(const ech *engine);
+const char *ech_renderer_error(const ech *engine);
 uint64_t ech_now_ns(void);
 .PP
 void ech_set_listener(ech *engine, const ech_listener *listener);
@@ -24,6 +30,9 @@ int ech_stop(ech *engine, ech_voice voice);
 int ech_stop_all(ech *engine);
 int ech_update_voice(ech *engine, ech_voice voice,
                      const ech_voice_update *update);
+int ech_post_render_event(ech *engine, uint32_t type,
+                          const void *payload, uint32_t payload_size,
+                          uint64_t timestamp_ns);
 .PP
 uint64_t ech_dropped_commands(const ech *engine);
 uint64_t ech_dropped_voices(const ech *engine);
@@ -32,24 +41,143 @@ int ech_offline_render(ech *engine, float *out, uint32_t frames,
 .fi
 .SH DESCRIPTION
 .B Echeia
-is a small C11 real-time audio engine with a lock-free single-producer
-single-consumer command ring, a triple-buffered listener snapshot, a
-preallocated voice table, and a deterministic spatial mixer for pre-decoded
-interleaved float32 PCM.
+is a small C11 real-time audio engine. Version 1.1 separates a low-latency
+output transport from one active replaceable renderer. The transport owns
+backend lifecycle, the monotonic clock and period anchors, a bounded
+single-producer single-consumer event ring, triple-buffered listener
+snapshots, block splitting, and a final output guard. The built-in default
+renderer owns the legacy voice table, mixer, spatializer, and master stage for
+pre-decoded interleaved float32 PCM, preserving Echeia 1.x behavior.
+.PP
 It provides native output backends for PipeWire and ALSA on Linux, WASAPI on
 Windows, and CoreAudio on macOS, plus an explicit
 .B ECH_BACKEND_OFFLINE
-backend that drives the same mixer synchronously for tests and reproducible
-rendering.
+backend that drives the same transport and renderer seam synchronously for
+tests and reproducible rendering.
 .PP
-All persistent memory is allocated during
-.BR ech_create ().
+All persistent memory is allocated during engine creation.
 Audio callbacks and
 .BR ech_offline_render ()
-do not allocate, free, lock, perform file I/O or logging, and drain at most
-256 queued commands per render call.
-Mixer work is bounded by the requested frame count and the configured voice
-count.
+do not allocate, free, lock, perform file I/O or logging, drain at most 256
+queued events per render call, and invoke exactly one renderer. Default
+renderer work is bounded by the requested frame count and configured voice
+count. Custom renderers must uphold the same real-time constraints.
+.PP
+The optional renderer ABI is declared in
+.IR echeia_renderer.h .
+Steam Audio is not an Echeia dependency and no Steam Audio types appear in its
+public headers; an external optional adapter may implement this renderer
+contract. That adapter and real 8 kHz hardware validation are not bundled by
+this release.
+.SH RENDERER SEAM
+The renderer is a plain C structure containing an ABI version
+.RB ( ECH_RENDERER_ABI_VERSION ),
+a name, caller-owned opaque state, and
+.BR init ,
+.BR process ,
+and
+.B shutdown
+callbacks. Echeia copies the descriptor but never owns or frees
+.BR state .
+There is no live renderer switching: select the renderer before creation and
+destroy/recreate the engine to change renderers or presets.
+.PP
+.B ech_renderer_init
+receives the effective engine sample rate, period metadata, stereo count,
+interleaved float32 format, and maximum voices. It initializes all persistent
+resources and reports
+.BR max_block_frames " (0 = unlimited),"
+.BR preferred_block_frames ,
+and capability bits.
+.B ECH_RENDERER_CAP_PCM_SOURCES
+advertises support for the core
+.BR ech_play / stop / update
+events; without it those legacy calls reject commands with
+0 or ECH_ERR_UNSUPPORTED rather than enqueueing.
+.PP
+.B ech_renderer_info
+fields:
+.B max_block_frames
+(0 means no transport split limit),
+.B preferred_block_frames
+(advisory), and
+.BR caps .
+.B ech_render_block
+fields:
+.B out
+(interleaved stereo float32,
+.I frames
+* 2 samples, or NULL when
+.I frames
+is 0),
+.BR frames ,
+.B frame_index
+(absolute output frame of
+.BR out [0]),
+.B anchor_ns
+(presentation estimate of
+.BR out [0]),
+.B master_gain
+(sanitized current gain),
+.BR events ,
+.BR event_count ,
+and
+.BR listener .
+.PP
+Lifecycle order is strict. On the owner thread, Echeia prepares/negotiates the
+backend, calls renderer
+.B init
+before any callback thread may render, and then activates the backend. On
+shutdown it stops and joins the backend callback/thread first, then calls
+renderer
+.BR shutdown ,
+then disposes the backend. Renderer init failure returns NULL from creation
+without starting a callback thread or calling
+.BR shutdown .
+.B process
+runs only on the active backend render thread (or OFFLINE caller thread), one
+thread at a time, and must accept any frame count up to its advertised limit.
+.PP
+The default renderer uses the legacy voice/mixer/spatializer and is never
+invoked beneath a custom renderer. Master gain is sanitized centrally and
+passed per block; the default renderer applies its existing master processing,
+and every renderer's output passes the final guard after each chunk:
+non-finite values become 0, denormals flush, and values clamp to [-1, 1].
+.PP
+Events are bounded POD records with type, payload size, timestamp, sequence,
+and a payload of at most
+.B ECH_RENDER_EVENT_PAYLOAD_MAX
+(128) bytes. Core types
+.BR ECH_RENDER_EVENT_PLAY ,
+.BR ECH_RENDER_EVENT_STOP ,
+.BR ECH_RENDER_EVENT_STOP_ALL ,
+and
+.B ECH_RENDER_EVENT_UPDATE_VOICE
+are reserved; user/renderer event types start at
+.BR ECH_RENDER_EVENT_USER_MIN .
+The ring holds 2048 events and drains at most 256 per render call. A render
+call delivers drained events only to its first renderer chunk; later chunks
+from splitting a large backend period have empty event lists. Chunks advance
+.B frame_index
+and offset
+.B anchor_ns
+by exact frames at the engine sample rate. A zero-frame call drains events,
+calls
+.B process
+with
+.I frames
+0 and
+.I out
+NULL, leaves output memory untouched, and does not advance the timeline.
+.PP
+A nonzero
+.B process
+return latches a renderer failure: output is silenced, further
+.B process
+calls stop, new producer commands/events are rejected, and
+.B ech_renderer_error ()
+reports the first diagnostic until destroy. This is independent of
+.BR ech_backend_error ().
 .SH CONFIGURATION AND LIFECYCLE
 .TP
 .B ech_config ech_config_default(void)
@@ -74,6 +202,17 @@ valid handle reporting
 with a capability unavailable reason and a diagnostic from
 .BR ech_backend_error ().
 .TP
+.B ech *ech_create_with_renderer(const ech_config *config, const ech_renderer *renderer)
+Create an engine using a custom renderer descriptor, or the built-in default
+renderer when
+.I renderer
+is NULL.
+Validates the configuration and renderer descriptor/ABI, negotiates the
+backend, calls renderer init, and activates the backend.
+Returns NULL for invalid configuration, unsupported/faulty renderer, renderer
+init failure, or allocation failure; backend prepare/activate failures retain
+the normal NONE fallback behavior.
+.TP
 .B ech_config
 Fields and ranges:
 .B backend
@@ -91,9 +230,10 @@ Fields and ranges:
 (1 to 256).
 .TP
 .B void ech_destroy(ech *engine)
-Stop the engine, join or stop its backend thread, and release all resources.
+Stop and join the backend callback/thread, call the renderer shutdown hook if
+initialized, dispose backend resources, and release engine state.
 Must not run concurrently with rendering or other engine operations.
-Safe to call after a runtime backend failure.
+Safe after runtime backend or renderer failure.
 .TP
 .B const ech_capabilities *ech_capabilities_get(const ech *engine)
 Return immutable backend metadata valid until
@@ -123,6 +263,17 @@ After a startup or runtime failure, return a stable NUL-terminated diagnostic
 string valid until
 .BR ech_destroy ().
 Safe to call from any thread.
+.TP
+.B const ech_renderer_info *ech_renderer_info_get(const ech *engine)
+Return immutable active renderer info (block limits and capability bits), or
+NULL when no renderer is active. Valid until destroy.
+.TP
+.B const char *ech_renderer_name(const ech *engine)
+Return the active renderer name, or NULL when no renderer is active.
+.TP
+.B const char *ech_renderer_error(const ech *engine)
+Return NULL until a renderer failure is latched; then return a stable
+NUL-terminated diagnostic valid until destroy. Independent of backend errors.
 .TP
 .B uint64_t ech_now_ns(void)
 Return monotonic nanoseconds from the same clock semantics used by all
@@ -241,9 +392,26 @@ Zero, non-finite, degenerate, or parallel vectors fall back to the last valid
 basis or the default basis; non-finite position components keep the last valid
 value.
 .TP
+.B int ech_post_render_event(ech *engine, uint32_t type, const void *payload, uint32_t payload_size, uint64_t timestamp_ns)
+Enqueue a user/renderer event from the single producer thread.
+.I type
+must be at least
+.BR ECH_RENDER_EVENT_USER_MIN ;
+.I payload_size
+must be at most 128 and
+.I payload
+may be NULL only when the size is 0.
+.I timestamp_ns
+uses
+.B ech_now_ns
+semantics (0 means immediate).
+Returns ECH_OK, ECH_ERR_INVALID, ECH_ERR_UNSUPPORTED (no active renderer or
+latched renderer failure), or ECH_ERR_FULL (ring full; increments
+.BR ech_dropped_commands ()).
+.TP
 .B uint64_t ech_dropped_commands(const ech *engine)
-Return the number of commands rejected because the SPSC command ring was full.
-Safe to call from any thread.
+Return the number of commands/events rejected because the SPSC event ring was
+full. Safe to call from any thread.
 .TP
 .B uint64_t ech_dropped_voices(const ech *engine)
 Return the number of plays rejected on the audio thread by the voice table.
@@ -281,6 +449,10 @@ validates arguments but returns 0;
 and
 .B ech_update_voice
 are validated no-ops;
+.B ech_post_render_event
+returns
+.BR ECH_ERR_UNSUPPORTED ;
+and
 .B ech_offline_render
 returns
 .BR ECH_ERR_UNSUPPORTED .
@@ -366,6 +538,19 @@ Device changes and hot-plugging are not broadly handled: PipeWire and ALSA
 report unrecoverable stream or device errors, WASAPI reports worker errors and
 does not track default-device hot-plug, and CoreAudio reports default output
 device changes when using the default device.
+.PP
+After a renderer
+.B process
+failure,
+.B ech_renderer_error ()
+returns a stable diagnostic, output is silenced, further renderer processing
+stops, new producer commands/events are rejected, and destroy remains safe.
+Renderer and backend diagnostics are separate.
+.PP
+The default and custom renderer path is validated with C tests, Zig tests,
+OFFLINE rendering, and synthetic rate cases including 8 kHz. Real ALSA, WASAPI,
+CoreAudio, and 8 kHz hardware validation, and an external Steam Audio adapter
+prototype, remain pending outside this repository.
 .SH THREADING
 .TP
 .B Owner thread
@@ -379,6 +564,7 @@ run on one owner thread at startup and shutdown.
 .BR ech_stop ,
 .BR ech_stop_all ,
 .BR ech_update_voice ,
+.BR ech_post_render_event ,
 and
 .B ech_set_listener
 must be called from one producer thread.
@@ -390,6 +576,9 @@ must be called from one producer thread.
 .BR ech_dropped_commands ,
 .BR ech_dropped_voices ,
 .BR ech_backend_error ,
+.BR ech_renderer_info_get ,
+.BR ech_renderer_name ,
+.BR ech_renderer_error ,
 and
 .B ech_now_ns
 may be called from any thread.
@@ -439,5 +628,5 @@ int main(void) {
 .BR pkg-config (1),
 .BR cmake (1)
 .PP
-Project documentation and examples are installed in the system documentation
-directory.
+Project documentation, the README, and the custom renderer example are
+installed or available from the source distribution.

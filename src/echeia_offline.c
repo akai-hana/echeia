@@ -2,13 +2,13 @@
 /*
  * Deterministic offline backend: no OS thread and no device. The caller
  * supplies exact period start timestamps to ech_offline_render(), which runs
- * the same core mixer path as real audio callbacks.
+ * the same transport/renderer path as real audio callbacks.
  */
 #include "echeia_internal.h"
 
 #include <string.h>
 
-static int offline_start(ech *engine, char *err, size_t err_cap) {
+static int offline_prepare(ech *engine, char *err, size_t err_cap) {
     (void)err;
     (void)err_cap;
     engine->backend = NULL;
@@ -17,12 +17,22 @@ static int offline_start(ech *engine, char *err, size_t err_cap) {
     return 0;
 }
 
+static int offline_activate(ech *engine, char *err, size_t err_cap) {
+    (void)engine;
+    (void)err;
+    (void)err_cap;
+    return 0;
+}
+
 static void offline_stop(ech *engine) { (void)engine; }
+static void offline_dispose(ech *engine) { (void)engine; }
 
 const ech_backend_ops ech_offline_ops = {
     "offline",
-    offline_start,
+    offline_prepare,
+    offline_activate,
     offline_stop,
+    offline_dispose,
 };
 
 int ech_offline_render(ech *engine, float *out, uint32_t frames,
@@ -33,6 +43,7 @@ int ech_offline_render(ech *engine, float *out, uint32_t frames,
     }
     if (!out) return ECH_ERR_INVALID;
     if (frames > ECH_MAX_RENDER_FRAMES) return ECH_ERR_INVALID;
-    ech_core_render(engine, out, frames, period_start_ns);
-    return ECH_OK;
+    return ech_transport_render(engine, out, frames, period_start_ns) == 0
+               ? ECH_OK
+               : ECH_ERR_UNSUPPORTED;
 }

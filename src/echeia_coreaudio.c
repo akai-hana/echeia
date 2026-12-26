@@ -35,6 +35,8 @@ typedef struct ech_coreaudio_state {
     uint64_t timebase_numer;
     uint64_t timebase_denom;
     _Atomic int running;
+    int unit_initialized;
+    int started;
     int device_listener_installed;
     AudioObjectPropertyAddress device_address;
 } ech_coreaudio_state;
@@ -51,6 +53,9 @@ static OSStatus ca_render_callback(void *inRefCon,
 
     if (!st || !ioData || inNumberFrames == 0) return noErr;
     if (ioData->mNumberBuffers == 0) return noErr;
+    if (!atomic_load_explicit(&st->running, memory_order_acquire)) {
+        return noErr;
+    }
 
     const int layout = ech_ca_layout_kind(ioData->mNumberBuffers);
     UInt32 cap_left = 0;
@@ -92,7 +97,7 @@ static OSStatus ca_render_callback(void *inRefCon,
 
         const uint64_t anchor =
             base_anchor + ech_ca_frame_offset_ns(offset, rate);
-        ech_core_render(st->engine, st->scratch, chunk, anchor);
+        (void)ech_transport_render(st->engine, st->scratch, chunk, anchor);
 
         if (layout == ECH_CA_LAYOUT_INTERLEAVED) {
             (void)ech_ca_copy_interleaved(st->scratch, chunk,
@@ -172,7 +177,7 @@ static void ca_error(char *err, size_t err_cap, const char *what,
              (int)status);
 }
 
-static int ca_start(ech *engine, char *err, size_t err_cap) {
+static int ca_prepare(ech *engine, char *err, size_t err_cap) {
     ech_coreaudio_state *st = (ech_coreaudio_state *)calloc(1, sizeof(*st));
     if (!st) {
         if (err && err_cap) snprintf(err, err_cap, "coreaudio: out of memory");
@@ -311,6 +316,7 @@ static int ca_start(ech *engine, char *err, size_t err_cap) {
         goto fail;
     }
     initialized = 1;
+    st->unit_initialized = 1;
 
     if (!explicit_device) {
         AudioObjectPropertyAddress address;
@@ -326,12 +332,6 @@ static int ca_start(ech *engine, char *err, size_t err_cap) {
         }
     }
 
-    status = AudioOutputUnitStart(st->unit);
-    if (status != noErr) {
-        ca_error(err, err_cap, "AudioOutputUnitStart", status);
-        goto fail;
-    }
-    atomic_store_explicit(&st->running, 1, memory_order_release);
     engine->backend = st;
     return 0;
 
@@ -349,11 +349,35 @@ fail:
     return -1;
 }
 
+static int ca_activate(ech *engine, char *err, size_t err_cap) {
+    ech_coreaudio_state *st = (ech_coreaudio_state *)engine->backend;
+    if (!st || !st->unit || !st->unit_initialized) return -1;
+    atomic_store_explicit(&st->running, 1, memory_order_release);
+    const OSStatus status = AudioOutputUnitStart(st->unit);
+    if (status != noErr) {
+        atomic_store_explicit(&st->running, 0, memory_order_release);
+        ca_error(err, err_cap, "AudioOutputUnitStart", status);
+        return -1;
+    }
+    st->started = 1;
+    return 0;
+}
+
 static void ca_stop(ech *engine) {
     ech_coreaudio_state *st = (ech_coreaudio_state *)engine->backend;
     if (!st) return;
-    engine->backend = NULL;
     atomic_store_explicit(&st->running, 0, memory_order_release);
+    if (st->started && st->unit) {
+        AudioOutputUnitStop(st->unit);
+        st->started = 0;
+    }
+}
+
+static void ca_dispose(ech *engine) {
+    ech_coreaudio_state *st = (ech_coreaudio_state *)engine->backend;
+    if (!st) return;
+    ca_stop(engine);
+    engine->backend = NULL;
     if (st->device_listener_installed) {
         (void)AudioObjectRemovePropertyListener(
             kAudioObjectSystemObject, &st->device_address,
@@ -361,8 +385,10 @@ static void ca_stop(ech *engine) {
         st->device_listener_installed = 0;
     }
     if (st->unit) {
-        AudioOutputUnitStop(st->unit);
-        AudioUnitUninitialize(st->unit);
+        if (st->unit_initialized) {
+            AudioUnitUninitialize(st->unit);
+            st->unit_initialized = 0;
+        }
         AudioComponentInstanceDispose(st->unit);
         st->unit = NULL;
     }
@@ -372,8 +398,10 @@ static void ca_stop(ech *engine) {
 
 const ech_backend_ops ech_coreaudio_ops = {
     "coreaudio",
-    ca_start,
+    ca_prepare,
+    ca_activate,
     ca_stop,
+    ca_dispose,
 };
 
 #endif /* __APPLE__ && ECHEIA_HAS_COREAUDIO */

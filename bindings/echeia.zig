@@ -18,6 +18,13 @@ pub const Pcm = c.ech_pcm;
 pub const PlayDesc = c.ech_play_desc;
 pub const Voice = c.ech_voice;
 pub const VoiceUpdate = c.ech_voice_update;
+pub const RenderEvent = c.ech_render_event;
+pub const RenderRenderer = c.ech_renderer;
+pub const RendererInit = c.ech_renderer_init;
+pub const RendererInfo = c.ech_renderer_info;
+pub const RenderBlock = c.ech_render_block;
+pub const render_event_payload_max: u32 = c.ECH_RENDER_EVENT_PAYLOAD_MAX;
+pub const renderer_cap_pcm_sources: u32 = c.ECH_RENDERER_CAP_PCM_SOURCES;
 
 pub const backend_none: Backend = c.ECH_BACKEND_NONE;
 pub const backend_auto: Backend = c.ECH_BACKEND_AUTO;
@@ -56,8 +63,37 @@ pub fn create(config: ?*const Config) ?*Engine {
     return c.ech_create(raw);
 }
 
+pub fn createWithRenderer(config: ?*const Config, renderer: ?*const RenderRenderer) ?*Engine {
+    const raw: [*c]const Config = if (config) |ptr| ptr else null;
+    const rend: [*c]const RenderRenderer = if (renderer) |ptr| ptr else null;
+    return c.ech_create_with_renderer(raw, rend);
+}
+
 pub fn destroy(engine: *Engine) void {
     c.ech_destroy(engine);
+}
+
+/// Post a renderer-namespaced event (type >= ECH_RENDER_EVENT_USER_MIN).
+pub fn postRenderEvent(engine: *Engine, event_type: u32, payload: ?*const anyopaque, payload_size: u32, timestamp_ns: u64) c_int {
+    return c.ech_post_render_event(engine, event_type, payload, payload_size, timestamp_ns);
+}
+
+pub fn rendererInfo(engine: *const Engine) ?*const RendererInfo {
+    const info = c.ech_renderer_info_get(engine);
+    if (info == null) return null;
+    return @ptrCast(info);
+}
+
+pub fn rendererName(engine: *const Engine) ?[]const u8 {
+    const text = c.ech_renderer_name(engine);
+    if (text == null) return null;
+    return std.mem.span(@as([*:0]const u8, @ptrCast(text)));
+}
+
+pub fn rendererError(engine: *const Engine) ?[]const u8 {
+    const text = c.ech_renderer_error(engine);
+    if (text == null) return null;
+    return std.mem.span(@as([*:0]const u8, @ptrCast(text)));
 }
 
 /// Immutable capabilities; valid until `destroy`.

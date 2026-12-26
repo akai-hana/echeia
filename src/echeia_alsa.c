@@ -158,8 +158,8 @@ static void *alsa_thread_main(void *arg) {
             anchor += d * 1000000000ull / st->rate;
         }
 
-        ech_core_render(st->engine, st->period_buffer, (uint32_t)st->frames,
-                        anchor);
+        (void)ech_transport_render(st->engine, st->period_buffer,
+                                   (uint32_t)st->frames, anchor);
 
         snd_pcm_uframes_t offset = 0;
         int stopped = 0;
@@ -205,7 +205,7 @@ static void *alsa_thread_main(void *arg) {
     return NULL;
 }
 
-static int alsa_start(ech *engine, char *err, size_t err_cap) {
+static int alsa_prepare(ech *engine, char *err, size_t err_cap) {
     ech_alsa_state *st = (ech_alsa_state *)calloc(1, sizeof(*st));
     if (!st) {
         if (err && err_cap) snprintf(err, err_cap, "alsa: out of memory");
@@ -372,26 +372,28 @@ static int alsa_start(ech *engine, char *err, size_t err_cap) {
         return -1;
     }
 
-    /* Commit negotiated capabilities before the audio thread can read them.
-     * ech_try_start_backend() rolls caps back if startup still fails below. */
+    /* Commit negotiated capabilities before activation can start callbacks.
+     * ech_try_start_backend() rolls caps back if activation still fails. */
     engine->caps.sample_rate = actual_rate;
     engine->caps.buffer_frames = (uint32_t)actual_period;
+    engine->backend = st;
+    return 0;
+}
 
-    rc = pthread_create(&st->thread, NULL, alsa_thread_main, st);
+static int alsa_activate(ech *engine, char *err, size_t err_cap) {
+    ech_alsa_state *st = (ech_alsa_state *)engine->backend;
+    if (!st) return -1;
+    atomic_store_explicit(&st->active, 1, memory_order_seq_cst);
+    const int rc = pthread_create(&st->thread, NULL, alsa_thread_main, st);
     if (rc != 0) {
+        atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
         if (err && err_cap) {
             snprintf(err, err_cap, "alsa: cannot start playback thread: %s",
                      strerror(rc));
         }
-        alsa_close_wake(st);
-        snd_pcm_close(st->pcm);
-        free(st->period_buffer);
-        free(st);
         return -1;
     }
     st->thread_started = 1;
-    engine->backend = st;
-    atomic_store_explicit(&st->active, 1, memory_order_seq_cst);
     if (atomic_load_explicit(&st->failed, memory_order_seq_cst) != 0) {
         ech_backend_report_error(
             engine,
@@ -403,6 +405,22 @@ static int alsa_start(ech *engine, char *err, size_t err_cap) {
 static void alsa_stop(ech *engine) {
     ech_alsa_state *st = (ech_alsa_state *)engine->backend;
     if (!st) return;
+    atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
+    atomic_store_explicit(&st->stop, 1, memory_order_release);
+    if (st->wake_pipe[1] >= 0) {
+        const char byte = 1;
+        (void)write(st->wake_pipe[1], &byte, 1);
+    }
+    if (st->thread_started) {
+        pthread_join(st->thread, NULL);
+        st->thread_started = 0;
+    }
+    if (st->pcm) snd_pcm_drop(st->pcm);
+}
+
+static void alsa_dispose(ech *engine) {
+    ech_alsa_state *st = (ech_alsa_state *)engine->backend;
+    if (!st) return;
     engine->backend = NULL;
     atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
     atomic_store_explicit(&st->stop, 1, memory_order_release);
@@ -412,11 +430,13 @@ static void alsa_stop(ech *engine) {
     }
     if (st->thread_started) {
         pthread_join(st->thread, NULL);
+        st->thread_started = 0;
     }
     alsa_close_wake(st);
     if (st->pcm) {
         snd_pcm_drop(st->pcm);
         snd_pcm_close(st->pcm);
+        st->pcm = NULL;
     }
     free(st->period_buffer);
     free(st);
@@ -424,8 +444,10 @@ static void alsa_stop(ech *engine) {
 
 const ech_backend_ops ech_alsa_ops = {
     "alsa",
-    alsa_start,
+    alsa_prepare,
+    alsa_activate,
     alsa_stop,
+    alsa_dispose,
 };
 
 #endif /* __linux__ && ECHEIA_HAS_ALSA */

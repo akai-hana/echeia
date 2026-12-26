@@ -308,6 +308,25 @@ int ech_cmd_ring_push(ech_cmd_ring *ring, const ech_command *command);
 int ech_cmd_ring_pop(ech_cmd_ring *ring, ech_command *out);
 uint64_t ech_cmd_ring_dropped(const ech_cmd_ring *ring);
 
+_Static_assert(sizeof(ech_render_play_event) <= ECH_RENDER_EVENT_PAYLOAD_MAX,
+               "render play payload exceeds event payload capacity");
+_Static_assert(sizeof(ech_render_voice_event) <= ECH_RENDER_EVENT_PAYLOAD_MAX,
+               "render voice payload exceeds event payload capacity");
+_Static_assert(sizeof(ech_render_update_event) <= ECH_RENDER_EVENT_PAYLOAD_MAX,
+               "render update payload exceeds event payload capacity");
+
+typedef struct ech_event_ring {
+    ECH_ALIGNAS(64) ech_render_event slots[ECH_CMD_CAPACITY];
+    ECH_ALIGNAS(64) _Atomic uint64_t head;
+    ECH_ALIGNAS(64) _Atomic uint64_t tail;
+    ECH_ALIGNAS(64) _Atomic uint64_t dropped;
+} ech_event_ring;
+
+void ech_event_ring_init(ech_event_ring *ring);
+int ech_event_ring_push(ech_event_ring *ring, const ech_render_event *event);
+int ech_event_ring_pop(ech_event_ring *ring, ech_render_event *out);
+uint64_t ech_event_ring_dropped(const ech_event_ring *ring);
+
 /* ------------------------------------------------------------------------- */
 /* Listener triple buffer                                                    */
 /* ------------------------------------------------------------------------- */
@@ -418,8 +437,14 @@ ech_voice_slot *ech_voice_table_acquire(ech_voice_slot *voices,
 
 typedef struct ech_backend_ops {
     const char *name;
-    int (*start)(ech *engine, char *err, size_t err_cap);
+    /* Prepare opens/negotiates resources but must not start callbacks or a
+     * playback thread. Activate starts them; only then may transport render. */
+    int (*prepare)(ech *engine, char *err, size_t err_cap);
+    int (*activate)(ech *engine, char *err, size_t err_cap);
+    /* Stop halts and joins all callbacks/threads. Dispose frees backend state
+     * after the renderer has been shut down. */
     void (*stop)(ech *engine);
+    void (*dispose)(ech *engine);
 } ech_backend_ops;
 
 struct ech {
@@ -434,7 +459,7 @@ struct ech {
     void *backend;
     ech_backend resolved_backend;
 
-    ech_cmd_ring ring;
+    ech_event_ring ring;
     ech_listener_tb listener_tb;
     ech_listener last_listener; /* producer-owned, always normalized/valid */
     _Atomic float master_gain;
@@ -443,8 +468,19 @@ struct ech {
     uint32_t voice_count;
 
     uint64_t next_voice_id; /* producer-owned */
-    uint64_t start_order;   /* consumer-owned */
+    uint64_t event_sequence; /* producer-owned */
+    uint64_t start_order;   /* consumer-owned (default renderer) */
     _Atomic uint64_t dropped_voices_internal;
+
+    ech_renderer renderer;
+    ech_renderer_info renderer_info;
+    _Atomic int renderer_initialized;
+    _Atomic int renderer_failed;
+    _Atomic int renderer_error_publishing;
+    _Atomic int renderer_error_published;
+    char renderer_error[ECH_REASON_CAPACITY];
+    uint64_t frame_index; /* render-thread-owned output timeline */
+    ech_render_event drain_events[ECH_CMD_DRAIN_BUDGET];
 };
 
 /* Shared backend startup/failure helpers (implemented in echeia.c). */
@@ -453,12 +489,33 @@ int ech_try_start_backend(ech *engine, ech_backend backend,
                           size_t err_cap);
 void ech_record_unavailable(ech *engine, const char *reason);
 void ech_backend_report_error(ech *engine, const char *message);
+void ech_renderer_report_error(ech *engine, const char *message);
 
-/* Single mixer entry used by offline and real backends. Renders interleaved
- * stereo float32 at engine->caps.sample_rate for frames output frames whose
- * frame 0 corresponds to anchor_ns. Never allocates or locks. */
+/* Transport render entry: drains events, splits chunks to the active
+ * renderer's limit, advances frame_index/anchors, and applies output guard.
+ * Returns 0 on success, -1 if a renderer process failure was latched. Never
+ * allocates or locks. */
+int ech_transport_render(ech *engine, float *out, uint32_t frames,
+                         uint64_t anchor_ns);
+
+/* Compatibility wrapper: renders through transport/default renderer. */
 void ech_core_render(ech *engine, float *out, uint32_t frames,
                      uint64_t anchor_ns);
+
+/* Built-in default renderer callbacks (current voice mixer/spatializer). */
+int ech_default_renderer_init(void *state, const ech_renderer_init *cfg,
+                              ech_renderer_info *info, char *err,
+                              size_t err_cap);
+int ech_default_renderer_process(void *state,
+                                 const ech_render_block *block);
+void ech_default_renderer_shutdown(void *state);
+
+/* Final finite/denormal/range guard (no gain stage). */
+void ech_output_guard(float *out, uint32_t frames);
+
+/* Aligned allocation helpers shared with the default renderer. */
+void *ech_alloc_aligned(size_t size, size_t alignment);
+void ech_free_aligned(void *ptr);
 
 /* Voice DSP entry used by ech_core_render. Mixes frames [start_frame, frames)
  * of the current period; marks the voice FREE when finished. */

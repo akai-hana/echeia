@@ -5,6 +5,7 @@ const c_flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Wpedantic" };
 const core_sources = &.{
     "src/echeia.c",
     "src/echeia_mix.c",
+    "src/echeia_default.c",
     "src/echeia_offline.c",
 };
 
@@ -144,6 +145,8 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
     lib.installHeader(b.path("include/echeia.h"), "echeia.h");
+    lib.installHeader(b.path("include/echeia_renderer.h"),
+                      "echeia_renderer.h");
     b.installFile("man/echeia.3", "share/man/man3/echeia.3");
 
     // Zig module: imports the translated header and wraps the static library.

@@ -59,10 +59,14 @@ typedef struct ech_wasapi_state {
     HANDLE ready_event;
     HANDLE buffer_event;
     HANDLE stop_event;
+    HANDLE activate_event;
     HANDLE thread;
     _Atomic int setup_ok;
     char error[ECH_REASON_CAPACITY];
     _Atomic int stop;
+    _Atomic int active;
+    _Atomic int started;
+    int thread_joined;
 } ech_wasapi_state;
 
 static void wasapi_set_error(ech_wasapi_state *st, const char *what,
@@ -365,11 +369,6 @@ static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
         return -1;
     }
 
-    hr = st->client->lpVtbl->Start(st->client);
-    if (FAILED(hr)) {
-        wasapi_set_error(st, "IAudioClient::Start", hr);
-        return -1;
-    }
     engine->caps.sample_rate = st->rate;
     engine->caps.buffer_frames = st->buffer_frames;
     return 0;
@@ -397,11 +396,28 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
     atomic_store_explicit(&st->setup_ok, 1, memory_order_release);
     SetEvent(st->ready_event);
 
+    int runtime_error = 0;
+    /* Do not touch or render the stream until activate() starts it. */
+    while (!atomic_load_explicit(&st->stop, memory_order_acquire) &&
+           !atomic_load_explicit(&st->active, memory_order_acquire)) {
+        HANDLE gate[2] = { st->stop_event, st->activate_event };
+        DWORD wait = WaitForMultipleObjects(2, gate, FALSE, INFINITE);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_OBJECT_0 + 1) break;
+        if (wait == WAIT_FAILED) {
+            snprintf(st->error, sizeof(st->error),
+                     "wasapi: activation wait failed (0x%08lX)",
+                     (unsigned long)GetLastError());
+            runtime_error = 1;
+            break;
+        }
+    }
+    if (!runtime_error &&
+        !atomic_load_explicit(&st->stop, memory_order_acquire) &&
+        atomic_load_explicit(&st->active, memory_order_acquire)) {
     HANDLE handles[2];
     handles[0] = st->stop_event;
     handles[1] = st->buffer_event;
 
-    int runtime_error = 0;
     while (!atomic_load_explicit(&st->stop, memory_order_acquire)) {
         DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
         if (wait == WAIT_OBJECT_0) break;
@@ -436,7 +452,8 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
         uint64_t anchor = ech_now_ns();
         anchor += (uint64_t)padding * 1000000000ull / (uint64_t)st->rate;
 
-        ech_core_render(st->engine, st->mix_buffer, frames, anchor);
+        (void)ech_transport_render(st->engine, st->mix_buffer, frames,
+                                      anchor);
 
         BYTE *device_data = NULL;
         hr = st->render->lpVtbl->GetBuffer(st->render, frames,
@@ -456,12 +473,14 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
             break;
         }
     }
+    }
 
     if (runtime_error) {
         ech_backend_report_error(
             st->engine, st->error[0] ? st->error : "wasapi: playback failed");
     }
-    if (st->client) {
+    if (st->client &&
+        atomic_load_explicit(&st->started, memory_order_acquire)) {
         st->client->lpVtbl->Stop(st->client);
     }
     wasapi_release_com(st);
@@ -476,11 +495,12 @@ static void wasapi_free_state(ech_wasapi_state *st) {
     if (st->ready_event) CloseHandle(st->ready_event);
     if (st->buffer_event) CloseHandle(st->buffer_event);
     if (st->stop_event) CloseHandle(st->stop_event);
+    if (st->activate_event) CloseHandle(st->activate_event);
     if (st->thread) CloseHandle(st->thread);
     free(st);
 }
 
-static int wasapi_start(ech *engine, char *err, size_t err_cap) {
+static int wasapi_prepare(ech *engine, char *err, size_t err_cap) {
     ech_wasapi_state *st = (ech_wasapi_state *)calloc(1, sizeof(*st));
     if (!st) {
         if (err && err_cap) snprintf(err, err_cap, "wasapi: out of memory");
@@ -489,11 +509,15 @@ static int wasapi_start(ech *engine, char *err, size_t err_cap) {
     st->engine = engine;
     atomic_init(&st->stop, 0);
     atomic_init(&st->setup_ok, 0);
+    atomic_init(&st->active, 0);
+    atomic_init(&st->started, 0);
 
     st->ready_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     st->buffer_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     st->stop_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!st->ready_event || !st->buffer_event || !st->stop_event) {
+    st->activate_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!st->ready_event || !st->buffer_event || !st->stop_event ||
+        !st->activate_event) {
         if (err && err_cap) {
             snprintf(err, err_cap, "wasapi: event creation failed");
         }
@@ -535,20 +559,50 @@ static int wasapi_start(ech *engine, char *err, size_t err_cap) {
     return 0;
 }
 
+static int wasapi_activate(ech *engine, char *err, size_t err_cap) {
+    ech_wasapi_state *st = (ech_wasapi_state *)engine->backend;
+    if (!st || !st->client) return -1;
+    HRESULT hr = st->client->lpVtbl->Start(st->client);
+    if (FAILED(hr)) {
+        wasapi_set_error(st, "IAudioClient::Start", hr);
+        if (err && err_cap) {
+            snprintf(err, err_cap, "%s",
+                     st->error[0] ? st->error : "wasapi: Start failed");
+        }
+        return -1;
+    }
+    atomic_store_explicit(&st->started, 1, memory_order_release);
+    atomic_store_explicit(&st->active, 1, memory_order_release);
+    if (st->activate_event) SetEvent(st->activate_event);
+    return 0;
+}
+
 static void wasapi_stop(ech *engine) {
     ech_wasapi_state *st = (ech_wasapi_state *)engine->backend;
     if (!st) return;
-    engine->backend = NULL;
+    atomic_store_explicit(&st->active, 0, memory_order_release);
     atomic_store_explicit(&st->stop, 1, memory_order_release);
     if (st->stop_event) SetEvent(st->stop_event);
-    if (st->thread) WaitForSingleObject(st->thread, INFINITE);
+    if (st->thread && !st->thread_joined) {
+        WaitForSingleObject(st->thread, INFINITE);
+        st->thread_joined = 1;
+    }
+}
+
+static void wasapi_dispose(ech *engine) {
+    ech_wasapi_state *st = (ech_wasapi_state *)engine->backend;
+    if (!st) return;
+    wasapi_stop(engine);
+    engine->backend = NULL;
     wasapi_free_state(st);
 }
 
 const ech_backend_ops ech_wasapi_ops = {
     "wasapi",
-    wasapi_start,
+    wasapi_prepare,
+    wasapi_activate,
     wasapi_stop,
+    wasapi_dispose,
 };
 
 #endif /* _WIN32 && ECHEIA_HAS_WASAPI */

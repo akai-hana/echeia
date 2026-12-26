@@ -40,7 +40,10 @@
  *   unavailable_reason, and a stable backend_error string. A runtime device
  *   failure is reported by ech_backend_error(); capabilities remain metadata
  *   for the selected backend, ech_play() returns 0, and ech_destroy() remains
- *   safe. Deliberately configured ECH_BACKEND_NONE is not an error.
+ *   safe. A custom renderer process failure is reported separately through
+ *   ech_renderer_error(), silences output, latches instead of retrying, and
+ *   also makes command/event producers reject new work. Deliberately
+ *   configured ECH_BACKEND_NONE is not an error.
  *
  * Play descriptor validation:
  *   - pcm->channels must be 1 or 2; frame_count > 0; sample_rate in
@@ -65,9 +68,9 @@
 #include <stdint.h>
 
 #define ECH_VERSION_MAJOR 1
-#define ECH_VERSION_MINOR 0
+#define ECH_VERSION_MINOR 1
 #define ECH_VERSION_PATCH 0
-#define ECH_VERSION_STRING "1.0.0"
+#define ECH_VERSION_STRING "1.1.0"
 
 #ifdef __cplusplus
 extern "C" {
@@ -190,8 +193,8 @@ float ech_master_gain(const ech *engine);
 
 /* Single producer thread. timestamp_ns is the monotonic trigger time
  * (0 = immediate). Returns voice id > 0 once enqueued, or 0 on failure.
- * Invalid args, backend NONE, a failed runtime backend, and a full ring return
- * 0; ring-full drops increment ech_dropped_commands(). Play does not allocate
+ * Invalid args, backend NONE, a failed runtime backend/renderer, and a full
+ * ring return 0; ring-full drops increment ech_dropped_commands(). Play does not allocate
  * the voice immediately: voice-table rejection on the audio thread increments
  * ech_dropped_voices(). Gain must be finite (negative clamps to 0, > 8 clamps
  * to 8); pitch must be finite and > 0 (clamped to [1/16, 16]). */
@@ -240,3 +243,7 @@ int ech_offline_render(ech *engine, float *out, uint32_t frames,
 #endif
 
 #endif /* ECHEIA_H */
+
+/* Optional additive renderer ABI; kept in a separate header but made visible
+ * to legacy single-include consumers. */
+#include "echeia_renderer.h"

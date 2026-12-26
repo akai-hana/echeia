@@ -26,6 +26,7 @@ else()
     set(ECHEIA_BUILD_TESTS_DEFAULT OFF)
 endif()
 option(ECHEIA_BUILD_TESTS "Build Echeia tests" ${ECHEIA_BUILD_TESTS_DEFAULT})
+option(ECHEIA_BUILD_EXAMPLES "Build Echeia examples" ${ECHEIA_BUILD_TESTS_DEFAULT})
 
 set(ECHEIA_ENABLE_PIPEWIRE "AUTO" CACHE STRING
     "Enable the PipeWire backend on Linux: AUTO, ON, or OFF")
@@ -55,6 +56,7 @@ _echeia_normalize_backend_state(ECHEIA_ENABLE_ALSA ECHEIA_ALSA_STATE)
 set(ECHEIA_SOURCES
     src/echeia.c
     src/echeia_mix.c
+    src/echeia_default.c
     src/echeia_offline.c
 )
 
@@ -251,7 +253,7 @@ write_basic_package_version_file(
 install(TARGETS echeia EXPORT echeiaTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
-install(FILES include/echeia.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES include/echeia.h include/echeia_renderer.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES LICENSE README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(FILES man/echeia.3 DESTINATION "${CMAKE_INSTALL_MANDIR}/man3")
 install(EXPORT echeiaTargets
@@ -267,6 +269,17 @@ install(FILES
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/echeia.pc"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
 )
+
+if(ECHEIA_BUILD_EXAMPLES)
+    add_executable(echeia_custom_renderer_example examples/custom_renderer.c)
+    target_link_libraries(echeia_custom_renderer_example PRIVATE echeia)
+    if(MSVC)
+        target_compile_options(echeia_custom_renderer_example PRIVATE /W4)
+    else()
+        target_compile_options(echeia_custom_renderer_example PRIVATE
+            -Wall -Wextra -Wpedantic)
+    endif()
+endif()
 
 if(ECHEIA_BUILD_TESTS)
     enable_testing()
