@@ -173,7 +173,7 @@ void ech_destroy(ech *engine);
  * reported through ech_backend_error(). */
 const ech_capabilities *ech_capabilities_get(const ech *engine);
 
-/* Monotonic nanoseconds, same clock semantics as tactus_now_ns(). */
+/* Monotonic nanoseconds from the platform monotonic clock. */
 uint64_t ech_now_ns(void);
 
 /* Listener: single producer thread. Forward/up zero or non-finite vectors

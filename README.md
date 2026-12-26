@@ -96,8 +96,8 @@ documentation accordingly.
   counted by `ech_dropped_commands` instead of blocking the producer thread.
 - Lock-free triple-buffered listener snapshot holding an orthonormalized
   position/forward/up basis; the audio side derives the right vector.
-- Monotonic nanosecond timestamps (`ech_now_ns`), compatible with Tactus's
-  `tactus_now_ns`. A future play timestamp schedules the start at a
+- Monotonic nanosecond timestamps (`ech_now_ns`). A future play timestamp
+  schedules the start at a
   sample-accurate offset inside the current or an upcoming render period.
 - Fixed preallocated voice table (`max_voices`, default 64, configured range
   `1..256`). Voices have time-invariant priority and a monotonic id. When the
@@ -585,16 +585,16 @@ pub fn main() !void {
 
 ## Conventions
 
-- **Coordinates**: OpenGL right-handed world space, matching Veduta and
-  Polychroma: `+X` right, `+Y` up, `-Z` forward.
+- **Coordinates**: OpenGL right-handed world space: `+X` right, `+Y` up,
+  `-Z` forward.
 - **Audio format**: internal engine format and device output are interleaved
   stereo float32 at the engine's sample rate. Distances are in caller-chosen
   world units (conventionally meters), gains are linear scalars, and pitch is
   a positive playback-rate multiplier.
-- **Timestamps**: monotonic nanoseconds from the same clock semantics as
-  `ech_now_ns` and `tactus_now_ns` (`CLOCK_MONOTONIC` on Linux, QPC on Windows,
-  mach time on macOS). The output period anchor represents the time of output
-  frame 0 of the block. Formats are wrap-safe.
+- **Timestamps**: monotonic nanoseconds from the platform monotonic clock
+  (`CLOCK_MONOTONIC` on Linux, QPC on Windows, mach time on macOS), matching
+  `ech_now_ns`. The output period anchor represents the time of output frame 0
+  of the block. Formats are wrap-safe.
 - **PCM ownership**: Echeia stores only descriptor pointers to interleaved
   float32 samples. Keep buffers alive and immutable while any voice referencing
   them can still play, and do not free them before `ech_destroy()`.
@@ -626,9 +626,8 @@ Moving decoding out of the render path and queuing value-based playback
 commands through a lock-free ring keeps latency low and lets spatial/timing
 behavior be verified deterministically with the OFFLINE backend.
 
-It follows the sibling libraries Tactus (input) and Veduta (graphics) in its
-plain C API, portable backend structure, build/packaging layout, and thin Zig
-bindings.
+It uses a plain C API, portable backend structure, build/packaging layout,
+and thin Zig bindings.
 
 ## License
 
