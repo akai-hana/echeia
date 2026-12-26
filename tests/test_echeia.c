@@ -1,5 +1,11 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /* Echeia C tests: primitives, offline render, timing, DSP, and lifecycle. */
+#if !defined(_WIN32)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "echeia_internal.h"
 
 #include <math.h>
@@ -8,6 +14,7 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <malloc.h>
 #include <windows.h>
 #define TEST_THREAD_RET DWORD WINAPI
 #define TEST_THREAD_RETURN return 0
@@ -34,6 +41,24 @@ static int test_thread_start(test_thread *t, void *(*fn)(void *), void *arg) {
 static void test_thread_join(test_thread t) { pthread_join(t, NULL); }
 static void test_yield(void) { sched_yield(); }
 #endif
+
+static void *test_alloc_aligned(size_t alignment, size_t size) {
+#ifdef _WIN32
+    return _aligned_malloc(size, alignment);
+#else
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, alignment, size) != 0) return NULL;
+    return ptr;
+#endif
+}
+
+static void test_free_aligned(void *ptr) {
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+}
 
 /* Optional allocation guard (GNU ld --wrap) enabled by CMake on Linux. */
 #ifdef ECH_TEST_LINK_WRAP
@@ -154,9 +179,12 @@ static void test_time_math(void) {
 /* ------------------------------------------------------------------------- */
 
 static void test_cmd_ring_basic(void) {
-    ech_cmd_ring *ring = (ech_cmd_ring *)calloc(1, sizeof(*ring));
+    ech_cmd_ring *ring =
+        (ech_cmd_ring *)test_alloc_aligned(64, sizeof(*ring));
     CHECK(ring != NULL);
     if (!ring) return;
+    CHECK(((uintptr_t)ring % 64u) == 0);
+    memset(ring, 0, sizeof(*ring));
     ech_cmd_ring_init(ring);
     ech_command cmd;
     ech_command out;
@@ -185,7 +213,7 @@ static void test_cmd_ring_basic(void) {
         CHECK(ech_cmd_ring_pop(ring, &out));
         CHECK(out.voice == cmd.voice);
     }
-    free(ring);
+    test_free_aligned(ring);
 }
 
 typedef struct ring_stress_ctx {
@@ -207,9 +235,12 @@ static TEST_THREAD_RET ring_producer_thread(void *arg) {
 }
 
 static void test_cmd_ring_concurrent(void) {
-    ech_cmd_ring *ring = (ech_cmd_ring *)calloc(1, sizeof(*ring));
+    ech_cmd_ring *ring =
+        (ech_cmd_ring *)test_alloc_aligned(64, sizeof(*ring));
     CHECK(ring != NULL);
     if (!ring) return;
+    CHECK(((uintptr_t)ring % 64u) == 0);
+    memset(ring, 0, sizeof(*ring));
     ech_cmd_ring_init(ring);
     const uint32_t count = 200000;
     ring_stress_ctx ctx = { .ring = ring, .count = count };
@@ -231,7 +262,7 @@ static void test_cmd_ring_concurrent(void) {
     test_thread_join(thread);
     CHECK(atomic_load(&ctx.failed) == 0);
     CHECK(received == count);
-    free(ring);
+    test_free_aligned(ring);
 }
 
 static void test_listener_triple_basic(void) {

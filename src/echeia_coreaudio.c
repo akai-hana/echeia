@@ -201,10 +201,16 @@ static int ca_start(ech *engine, char *err, size_t err_cap) {
     st->timebase_denom = timebase.denom;
     atomic_init(&st->running, 0);
 
+    const int explicit_device =
+        engine->config.device && engine->config.device[0];
+
     AudioComponentDescription desc;
     memset(&desc, 0, sizeof(desc));
     desc.componentType = kAudioUnitType_Output;
-    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+    /* The default-output unit follows the system default device; an explicit
+     * AudioDeviceID requires the HAL output unit to select a specific device. */
+    desc.componentSubType = explicit_device ? kAudioUnitSubType_HALOutput
+                                            : kAudioUnitSubType_DefaultOutput;
     desc.componentManufacturer = kAudioUnitManufacturer_Apple;
 
     AudioComponent component = AudioComponentFindNext(NULL, &desc);
@@ -228,8 +234,6 @@ static int ca_start(ech *engine, char *err, size_t err_cap) {
     }
 
     int initialized = 0;
-    const int explicit_device =
-        engine->config.device && engine->config.device[0];
     if (explicit_device) {
         errno = 0;
         char *end = NULL;

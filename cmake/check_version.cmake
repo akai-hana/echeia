@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
-# SPDX-License-Identifier: MPL-2.0
-# Keep include/echeia.h, build.zig.zon, README.md, and tests in sync.
+# Keep include/echeia.h, build.zig.zon, tests, README.md, and man/echeia.3 in
+# sync.
 if(NOT DEFINED EXPECTED_VERSION OR NOT DEFINED SOURCE_DIR)
     message(FATAL_ERROR "EXPECTED_VERSION and SOURCE_DIR are required")
 endif()
@@ -38,8 +38,15 @@ if(NOT CMAKE_MATCH_1 STREQUAL EXPECTED_VERSION)
 endif()
 
 file(READ "${SOURCE_DIR}/README.md" _readme)
-if(NOT _readme MATCHES "Version ${EXPECTED_VERSION} is early")
-    message(FATAL_ERROR "README.md is missing the current version note")
+string(FIND "${_readme}" "Current release: ${EXPECTED_VERSION}" _readme_version_pos)
+if(_readme_version_pos EQUAL -1)
+    message(FATAL_ERROR "README.md is missing the current release version")
+endif()
+
+file(READ "${SOURCE_DIR}/man/echeia.3" _manpage)
+string(FIND "${_manpage}" "Echeia ${EXPECTED_VERSION}" _manpage_version_pos)
+if(_manpage_version_pos EQUAL -1)
+    message(FATAL_ERROR "man/echeia.3 is missing version ${EXPECTED_VERSION}")
 endif()
 
 message(STATUS "Echeia version ${EXPECTED_VERSION} is consistent")

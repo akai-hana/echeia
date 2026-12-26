@@ -1,0 +1,443 @@
+.\" SPDX-License-Identifier: MPL-2.0
+.TH ECHEIA 3 "2026-12-26" "Echeia 0.3.0" "Library Functions"
+.SH NAME
+echeia \- lightweight real-time audio engine for interactive applications
+.SH SYNOPSIS
+.nf
+#include <echeia.h>
+.PP
+ech_config ech_config_default(void);
+ech_play_desc ech_play_desc_default(void);
+ech *ech_create(const ech_config *config);
+void ech_destroy(ech *engine);
+const ech_capabilities *ech_capabilities_get(const ech *engine);
+const char *ech_backend_error(const ech *engine);
+uint64_t ech_now_ns(void);
+.PP
+void ech_set_listener(ech *engine, const ech_listener *listener);
+void ech_set_master_gain(ech *engine, float gain);
+float ech_master_gain(const ech *engine);
+.PP
+ech_voice ech_play(ech *engine, const ech_play_desc *desc,
+                   uint64_t timestamp_ns);
+int ech_stop(ech *engine, ech_voice voice);
+int ech_stop_all(ech *engine);
+int ech_update_voice(ech *engine, ech_voice voice,
+                     const ech_voice_update *update);
+.PP
+uint64_t ech_dropped_commands(const ech *engine);
+uint64_t ech_dropped_voices(const ech *engine);
+int ech_offline_render(ech *engine, float *out, uint32_t frames,
+                       uint64_t period_start_ns);
+.fi
+.SH DESCRIPTION
+.B Echeia
+is a small C11 real-time audio engine with a lock-free single-producer
+single-consumer command ring, a triple-buffered listener snapshot, a
+preallocated voice table, and a deterministic spatial mixer for pre-decoded
+interleaved float32 PCM.
+It provides native output backends for PipeWire and ALSA on Linux, WASAPI on
+Windows, and CoreAudio on macOS, plus an explicit
+.B ECH_BACKEND_OFFLINE
+backend that drives the same mixer synchronously for tests and reproducible
+rendering.
+.PP
+All persistent memory is allocated during
+.BR ech_create ().
+Audio callbacks and
+.BR ech_offline_render ()
+do not allocate, free, lock, perform file I/O or logging, and drain at most
+256 queued commands per render call.
+Mixer work is bounded by the requested frame count and the configured voice
+count.
+.SH CONFIGURATION AND LIFECYCLE
+.TP
+.B ech_config ech_config_default(void)
+Return a configuration with
+.B ECH_BACKEND_AUTO
+backend,
+.B app_name
+"echeia",
+.B device
+NULL,
+48000 Hz sample rate, 256 frame buffer, and 64 voices.
+.TP
+.B ech *ech_create(const ech_config *config)
+Create and start an engine.
+Pass NULL to use
+.BR ech_config_default ().
+Returns NULL for an invalid configuration, an explicitly requested uncompiled
+backend, or allocation failure.
+A selected backend startup failure (explicit or AUTO) otherwise returns a
+valid handle reporting
+.B ECH_BACKEND_NONE
+with a capability unavailable reason and a diagnostic from
+.BR ech_backend_error ().
+.TP
+.B ech_config
+Fields and ranges:
+.B backend
+(default
+.BR ECH_BACKEND_AUTO ),
+.B app_name
+(default "echeia", used during creation),
+.B device
+(default NULL, backend-specific string),
+.B sample_rate
+(8000 to 192000 Hz),
+.B buffer_frames
+(32 to 2048), and
+.B max_voices
+(1 to 256).
+.TP
+.B void ech_destroy(ech *engine)
+Stop the engine, join or stop its backend thread, and release all resources.
+Must not run concurrently with rendering or other engine operations.
+Safe to call after a runtime backend failure.
+.TP
+.B const ech_capabilities *ech_capabilities_get(const ech *engine)
+Return immutable backend metadata valid until
+.BR ech_destroy ():
+selected backend,
+.BR backend_name ,
+.BR sample_rate ,
+.BR buffer_frames ,
+.BR max_voices ,
+and
+.B unavailable_reason
+(non-NULL only when
+.B backend
+is
+.BR ECH_BACKEND_NONE ).
+Negotiated rates and periods are reported for ALSA and WASAPI; PipeWire,
+CoreAudio, and OFFLINE report the requested configuration values.
+A runtime failure keeps these fields as metadata.
+.TP
+.B const char *ech_backend_error(const ech *engine)
+Return NULL while healthy, including a deliberately configured
+.B ECH_BACKEND_NONE
+or
+.B ECH_BACKEND_OFFLINE
+engine.
+After a startup or runtime failure, return a stable NUL-terminated diagnostic
+string valid until
+.BR ech_destroy ().
+Safe to call from any thread.
+.TP
+.B uint64_t ech_now_ns(void)
+Return monotonic nanoseconds from the same clock semantics used by all
+timestamps accepted by the API.
+.SH PLAYBACK AND UPDATES
+.TP
+.B ech_play_desc ech_play_desc_default(void)
+Return a play descriptor with gain 1, pitch 1,
+.B min_distance
+1,
+.B max_distance
+64,
+.B spatial
+1, and
+.B priority
+128; the
+.B pcm
+and
+.B position
+fields are zeroed.
+.TP
+.B ech_voice ech_play(ech *engine, const ech_play_desc *desc, uint64_t timestamp_ns)
+Validate and enqueue a play command.
+Returns a monotonic nonzero voice id when the command is accepted, or 0 for
+invalid arguments, a NONE backend, a runtime backend failure, or a full command
+ring.
+A timestamp of 0 is immediate; a past timestamp starts at frame 0 of the
+current period; a future timestamp schedules sample-accurate sub-buffer playback
+across render periods.
+Acceptance into the ring does not guarantee voice-table allocation on the audio
+thread: if the table is full, the play steals the lowest-priority
+victim when its priority is greater than or equal to the victim's, choosing
+the oldest start order on ties; otherwise it is dropped and counted by
+.BR ech_dropped_voices ().
+.TP
+Play validation
+The
+.B ech_pcm
+descriptor requires a non-NULL sample pointer,
+.BR frame_count " > 0,"
+1 or 2 channels, and a sample rate from 8000 to 192000 Hz.
+Gain must be finite; negative values clamp to 0 and values above 8 clamp to 8.
+Pitch must be finite and positive; it clamps to [1/16, 16].
+Non-finite positions are sanitized to 0.
+Loop ranges are clamped to
+.BR frame_count ;
+.B loop_end
+of 0 means
+.BR frame_count ,
+and ranges shorter than two frames or with
+.B loop_start " >= " loop_end
+disable looping.
+.B min_distance
+and
+.B max_distance
+must be finite with
+.BR "0 < min_distance < max_distance" ;
+otherwise they fall back toward min 1 and max 64 with max greater than min.
+.B priority
+is in 0 to 255 and is fixed at play time.
+.TP
+.B int ech_stop(ech *engine, ech_voice voice)
+.TQ
+.B int ech_stop_all(ech *engine)
+Enqueue a 2 ms fade-out stop for one voice or all playing voices.
+Stopping a pending voice frees it immediately.
+Stale or unknown voice ids are ignored on the audio side.
+Return
+.BR ECH_OK ,
+.BR ECH_ERR_INVALID ,
+or
+.BR ECH_ERR_FULL .
+On a NONE backend these are validated no-ops returning
+.BR ECH_OK
+(or
+.BR ECH_ERR_INVALID )
+without enqueueing.
+.TP
+.B int ech_update_voice(ech *engine, ech_voice voice, const ech_voice_update *update)
+Update an active voice using the
+.BR ECH_UPDATE_POSITION ,
+.BR ECH_UPDATE_GAIN ,
+and
+.BR ECH_UPDATE_PITCH
+flags.
+Gain clamps to [0, 8] and pitch must be finite and positive (clamped to
+[1/16, 16]); an invalid gain or pitch clears only that update bit.
+Unknown or stolen ids are ignored.
+Priority is fixed at play time.
+Gain, pitch, and spatial controls are smoothed per sample over a fixed 5 ms,
+independent of render block size.
+On a NONE backend the call returns
+.B ECH_OK
+as a validated no-op, including when no normalized update bits remain.
+.TP
+.B void ech_set_master_gain(ech *engine, float gain)
+Set master gain from any thread.
+Values are sanitized as NaN to 1, values less than or equal to 0 to 0, and
+values greater than or equal to 8 to 8.
+The target applies once at the next render-block boundary without a per-sample
+ramp.
+.TP
+.B float ech_master_gain(const ech *engine)
+Return the current sanitized master gain.
+Safe to call from any thread.
+.TP
+.B void ech_set_listener(ech *engine, const ech_listener *listener)
+Publish a listener position, forward, and up snapshot from the single producer
+thread.
+Coordinates use OpenGL right-handed world space: +X right, +Y up, -Z forward.
+The default basis is position (0, 0, 0), forward (0, 0, -1), and up (0, 1, 0).
+Forward is normalized and up is orthogonalized against forward; right is
+derived as
+.IR "normalize(cross(forward, up))" .
+Zero, non-finite, degenerate, or parallel vectors fall back to the last valid
+basis or the default basis; non-finite position components keep the last valid
+value.
+.TP
+.B uint64_t ech_dropped_commands(const ech *engine)
+Return the number of commands rejected because the SPSC command ring was full.
+Safe to call from any thread.
+.TP
+.B uint64_t ech_dropped_voices(const ech *engine)
+Return the number of plays rejected on the audio thread by the voice table.
+Safe to call from any thread.
+.TP
+.B int ech_offline_render(ech *engine, float *out, uint32_t frames, uint64_t period_start_ns)
+Synchronously render interleaved stereo float32 frames when the engine uses
+.BR ECH_BACKEND_OFFLINE .
+The output buffer must hold
+.I "frames * 2"
+floats and must be non-NULL even when
+.I frames
+is 0.
+.I frames
+must not exceed 1048576.
+.I period_start_ns
+is the monotonic time of output frame 0.
+A valid zero-frame call still drains up to the bounded 256-command budget and
+returns
+.BR ECH_OK .
+Never allocates.
+Returns
+.BR ECH_ERR_INVALID
+for a NULL output pointer, an invalid engine, or too many frames, and
+.BR ECH_ERR_UNSUPPORTED
+for a non-OFFLINE engine (including NONE).
+.SH BACKENDS
+.TP
+.B ECH_BACKEND_NONE
+Healthy silent fallback handle with no device output.
+.B ech_play
+validates arguments but returns 0;
+.B ech_stop ,
+.B ech_stop_all ,
+and
+.B ech_update_voice
+are validated no-ops;
+.B ech_offline_render
+returns
+.BR ECH_ERR_UNSUPPORTED .
+A deliberately configured NONE backend is not an error.
+.TP
+.B ECH_BACKEND_OFFLINE
+Explicit deterministic renderer using the same mixer core, suitable for tests
+and automated timing or spatial checks.
+.TP
+.B ECH_BACKEND_AUTO
+Try compiled platform backends in order (PipeWire then ALSA on Linux; the
+platform backend on Windows or macOS) and fall back to NONE with a reason and
+backend error if no candidate starts.
+.TP
+.B ECH_BACKEND_PIPEWIRE
+Linux PipeWire output stream.
+Reports requested rate and period capabilities.
+Uses
+.B app_name
+as application name and its sanitized form as node name;
+.B device
+selects a PipeWire target object or node.
+.TP
+.B ECH_BACKEND_ALSA
+Linux ALSA PCM output using a non-blocking F32LE stereo stream, poll on ALSA
+descriptors plus a stop wake pipe, and best-effort real-time scheduling.
+Reports negotiated rate and period capabilities.
+.B device
+is an ALSA PCM name such as "default".
+.TP
+.B ECH_BACKEND_WASAPI
+Windows shared-mode WASAPI output stream using an event callback and a
+low-latency IAudioClient3 stream when available, with a legacy IAudioClient
+fallback for shared mode.
+Supports stereo F32, PCM16, or PCM32 device formats and reports negotiated rate
+and buffer capabilities.
+.B device
+is a UTF-8 Windows endpoint ID passed to
+.BR IMMDeviceEnumerator::GetDevice ;
+an empty or NULL value uses the default render endpoint.
+.TP
+.B ECH_BACKEND_COREAUDIO
+macOS AudioUnit render callback using a default-output unit, or a HAL output
+unit when an explicit device is selected.
+Reports requested rate and period capabilities.
+.B device
+must be a numeric
+.B AudioDeviceID
+as an unsigned decimal string; NULL or empty uses the default output device.
+.SH BEHAVIOR NOTES
+PCM buffers are caller-owned and must remain alive and unchanged while any
+voice can still reference them, or until
+.BR ech_destroy ().
+Echeia does not copy or free PCM memory.
+PCM is interleaved float32, mono or stereo, at 8000 to 192000 Hz.
+The internal engine format and device output are interleaved stereo float32.
+.PP
+Mono spatial voices use the full first-order binaural path: fractional ITD
+delay, ILD panning gains, per-ear head-shadow low-pass, elevation high shelf,
+distance attenuation, and distance fade near
+.BR max_distance .
+Stereo spatial voices use distance attenuation and stereo balance only.
+Non-spatial voices mix to both channels equally.
+.PP
+Voice gain, pitch, and spatial controls are smoothed with a linear retarget over
+a fixed 5 ms, independent of render block size.
+New voices start at their play values.
+Master gain is applied at render-block boundaries.
+The final mix hard-clamps output to [-1, 1], cleans non-finite values, and
+flushes denormals.
+Voice ids start at 1 and wrap back to 1 rather than 0 on 64-bit overflow.
+When a slot is stolen it is overwritten immediately without a crossfade.
+.PP
+After a runtime backend failure,
+.B ech_backend_error ()
+returns the first published diagnostic and remains valid until destroy,
+capabilities remain metadata for the selected backend,
+.B ech_play
+returns 0, and
+.B ech_destroy
+remains safe.
+Device changes and hot-plugging are not broadly handled: PipeWire and ALSA
+report unrecoverable stream or device errors, WASAPI reports worker errors and
+does not track default-device hot-plug, and CoreAudio reports default output
+device changes when using the default device.
+.SH THREADING
+.TP
+.B Owner thread
+.B ech_create
+and
+.B ech_destroy
+run on one owner thread at startup and shutdown.
+.TP
+.B Single producer thread
+.BR ech_play ,
+.BR ech_stop ,
+.BR ech_stop_all ,
+.BR ech_update_voice ,
+and
+.B ech_set_listener
+must be called from one producer thread.
+.TP
+.B Any thread
+.BR ech_set_master_gain ,
+.BR ech_master_gain ,
+.BR ech_capabilities_get ,
+.BR ech_dropped_commands ,
+.BR ech_dropped_voices ,
+.BR ech_backend_error ,
+and
+.B ech_now_ns
+may be called from any thread.
+.TP
+.B Render thread
+.B ech_offline_render
+runs on one render thread and must not run concurrently with
+.BR ech_destroy .
+.SH RETURN VALUES
+Functions returning
+.B int
+use
+.BR ECH_OK ,
+.BR ECH_ERR_INVALID ,
+.BR ECH_ERR_FULL ,
+or
+.BR ECH_ERR_UNSUPPORTED .
+.B ech_play
+returns 0 on rejection and a positive voice id once the command is enqueued.
+.B ech_create
+returns NULL on invalid configuration, uncompiled explicit backend, or
+allocation failure, and otherwise returns a valid handle, including silent NONE
+fallback handles.
+.SH EXAMPLE
+.nf
+#include <echeia.h>
+#include <stdio.h>
+
+int main(void) {
+    ech_config cfg = ech_config_default();
+    cfg.backend = ECH_BACKEND_OFFLINE;
+    ech *engine = ech_create(&cfg);
+    if (!engine) return 1;
+
+    float out[256 * 2];
+    if (ech_offline_render(engine, out, 256, ech_now_ns()) != ECH_OK) {
+        ech_destroy(engine);
+        return 1;
+    }
+    const ech_capabilities *caps = ech_capabilities_get(engine);
+    printf("backend: %s\\n", caps->backend_name);
+    ech_destroy(engine);
+    return 0;
+}
+.fi
+.SH SEE ALSO
+.BR pkg-config (1),
+.BR cmake (1)
+.PP
+Project documentation and examples are installed in the system documentation
+directory.

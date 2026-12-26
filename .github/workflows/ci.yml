@@ -98,6 +98,7 @@ jobs:
           cmake --install build --prefix "$RUNNER_TEMP/echeia-prefix"
           test -f "$RUNNER_TEMP/echeia-prefix/share/doc/echeia/LICENSE"
           test -f "$RUNNER_TEMP/echeia-prefix/share/doc/echeia/README.md"
+          test -f "$RUNNER_TEMP/echeia-prefix/share/man/man3/echeia.3"
       - name: CMake find_package consumer
         run: |
           mkdir -p "$RUNNER_TEMP/cmake-consumer"

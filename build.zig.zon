@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 .{
     .name = .echeia,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x96d65d073c43a9a,
     .paths = .{
@@ -16,5 +16,6 @@
         "echeia.pc.in",
         "LICENSE",
         "README.md",
+        "man",
     },
 }

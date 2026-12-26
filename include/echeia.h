@@ -22,7 +22,7 @@
  * PCM ownership:
  *   PCM descriptors and sample buffers are caller-owned and immutable while
  *   any voice can still reference them (or until ech_destroy()). Echeia does
- *   not copy or free PCM memory in 0.2.0.
+ *   not copy or free PCM memory.
  *
  * Threading:
  *   - ech_create, ech_destroy: one owner thread, at startup/shutdown.
@@ -65,9 +65,9 @@
 #include <stdint.h>
 
 #define ECH_VERSION_MAJOR 0
-#define ECH_VERSION_MINOR 2
+#define ECH_VERSION_MINOR 3
 #define ECH_VERSION_PATCH 0
-#define ECH_VERSION_STRING "0.2.0"
+#define ECH_VERSION_STRING "0.3.0"
 
 #ifdef __cplusplus
 extern "C" {

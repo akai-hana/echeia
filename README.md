@@ -133,7 +133,7 @@ documentation accordingly.
 | `ECH_BACKEND_PIPEWIRE` | Linux | Default `AUTO` candidate when PipeWire is compiled in; uses `PW_STREAM_FLAG_RT_PROCESS`; reports requested rate/period caps |
 | `ECH_BACKEND_ALSA` | Linux | Fallback `AUTO` candidate; requires ALSA development files to compile; reports negotiated rate/period caps |
 | `ECH_BACKEND_WASAPI` | Windows | Shared-mode `IAudioClient3` low-latency stream with event callback; startup blocks until the stream is ready; reports negotiated rate/buffer caps |
-| `ECH_BACKEND_COREAUDIO` | macOS | Default output AudioUnit render callback; reports requested rate/period caps |
+| `ECH_BACKEND_COREAUDIO` | macOS | Default-output AudioUnit render callback (HAL output unit for an explicit `AudioDeviceID`); reports requested rate/period caps |
 | `ECH_BACKEND_NONE` | Any | Silent fallback handle with `unavailable_reason` when no backend starts; `ech_backend_error()` stays `NULL` for a deliberate `NONE` |
 
 ## Known issues and limitations
@@ -154,26 +154,28 @@ documentation accordingly.
 
 - Echeia is zero-copy: the caller owns every PCM sample buffer and must keep it
   alive and unchanged for as long as any voice can still reference it. Echeia
-  does not copy or free PCM memory in 0.2.0.
+  does not copy or free PCM memory.
 - Only pre-decoded float32 PCM is supported; there are no decoders, streaming
   sources, or seekable music files.
 - The spatializer is intentionally first-order and lightweight: no HRTF
   convolution, reverb zones, occlusion, Doppler, or surround mixing.
 - When a play steals a slot, the active voice is replaced immediately on the
   audio thread (its slot is overwritten, with no crossfade). This abrupt
-  replacement is accepted 0.2 behavior rather than a click-free steal fade.
-- `ECH_BACKEND_NONE` handles remain valid for queries, listener/gain updates,
-  and `ech_play` argument validation, but `ech_play` returns 0 and render paths
-  are no-ops with no device output. `ech_stop`, `ech_stop_all`, and
-  `ech_update_voice` are validated no-ops that return `ECH_OK` (or the
-  argument error) without enqueueing commands.
+  replacement is intentional behavior rather than a click-free steal fade.
+- `ECH_BACKEND_NONE` handles remain valid for queries and listener/gain
+  updates. `ech_play` validates arguments but returns 0 without output;
+  `ech_stop`, `ech_stop_all`, and `ech_update_voice` are validated no-ops that
+  return `ECH_OK` (or the argument error) without enqueueing commands; and
+  `ech_offline_render` returns `ECH_ERR_UNSUPPORTED` because the engine is not
+  an `OFFLINE` engine.
 - Master gain changes take effect at the next render-block boundary without a
   ramp; per-voice gain, pitch, and spatial control changes are ramped per
   sample over a fixed 5 ms regardless of block size.
 - Voice ids are monotonic 64-bit values starting at 1; 0 is invalid. In
   practice ids are not reused, but if the 64-bit counter wraps, ids resume at
   1 and skip 0.
-- Version 0.2.0 is early; the public API may change before 1.0.
+- Current release: 0.3.0. The API is still pre-1.0; minor releases may
+  include breaking changes.
 
 **Backend limitations**
 
@@ -246,7 +248,7 @@ Tests are built only when Echeia is the top-level project; set
 `ECHEIA_BUILD_TESTS` to override.
 
 To install the static library, header, CMake package config, pkg-config file,
-`LICENSE`, and `README.md`:
+`LICENSE`, `README.md`, and the `echeia(3)` manual page:
 
 ```sh
 cmake --install build --prefix /usr/local
@@ -268,8 +270,8 @@ cc app.c $(pkg-config --cflags --libs echeia)
 
 ### Zig
 
-To run the C and Zig tests, then build the static library and header into
-`zig-out/`:
+To run the C and Zig tests, then build the static library, header, and
+`echeia(3)` manual page into `zig-out/`:
 
 ```sh
 zig build test
@@ -284,12 +286,14 @@ core plus offline backend:
 zig build test -Dpipewire=false -Dalsa=false
 ```
 
-On native Linux, omitted backend flags auto-detect via pkg-config. When
-cross-compiling to Linux, auto-detection defaults to disabled because the host
-probe cannot prove target libraries exist; pass explicit `-Dpipewire=...` and
-`-Dalsa=...` flags when cross-linking those backends. Windows Zig builds link
-`ole32`, `oleaut32`, and `uuid`; macOS Zig builds link the CoreAudio
-frameworks.
+On native Linux, omitted backend flags auto-detect via pkg-config. Explicitly
+enabling ALSA in Zig requires the `alsa` pkg-config module and links it through
+pkg-config so non-standard include and library paths work; PipeWire uses
+pkg-config metadata when available. When cross-compiling to Linux,
+auto-detection defaults to disabled because the host probe cannot prove target
+libraries exist; pass explicit `-Dpipewire=...` and `-Dalsa=...` flags when
+cross-linking those backends. Windows Zig builds link `ole32`, `oleaut32`, and
+`uuid`; macOS Zig builds link the CoreAudio frameworks.
 
 To add Echeia to a Zig project, declare it in `build.zig.zon`:
 
@@ -505,7 +509,7 @@ pub fn main() !void {
   is rejected on the audio thread and increments `ech_dropped_voices`. IDs of
   stopped or stolen voices are ignored by later stop/update commands.
 - A stolen slot is overwritten immediately without a steal fade; the previous
-  sound stops abruptly (accepted 0.2 behavior).
+  sound stops abruptly (intentional behavior).
 - `timestamp_ns == 0` means immediate playback. A past timestamp starts at
   frame 0 of the current period. A future timestamp delays the voice until
   the corresponding sample offset, including across render periods.

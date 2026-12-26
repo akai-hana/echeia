@@ -313,6 +313,15 @@ static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
                               10000000ull) /
                              st->rate);
         if (duration <= 0) duration = 100000;
+        /* The legacy shared-mode event-driven path requires a buffer at
+         * least as large as the device's default engine period. */
+        REFERENCE_TIME default_period = 0;
+        REFERENCE_TIME min_period = 0;
+        if (SUCCEEDED(st->client->lpVtbl->GetDevicePeriod(
+                st->client, &default_period, &min_period)) &&
+            default_period > 0 && duration < default_period) {
+            duration = default_period;
+        }
         hr = st->client->lpVtbl->Initialize(
             st->client, AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK, duration, 0, st->format,

@@ -62,7 +62,9 @@ fn addPlatformBackend(
                     .files = &.{"src/echeia_alsa.c"},
                     .flags = c_flags,
                 });
-                module.linkSystemLibrary("asound", .{ .use_pkg_config = .no });
+                module.linkSystemLibrary("alsa", .{
+                    .use_pkg_config = .force,
+                });
             }
             module.linkSystemLibrary("pthread", .{});
             module.linkSystemLibrary("m", .{});
@@ -142,6 +144,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
     lib.installHeader(b.path("include/echeia.h"), "echeia.h");
+    b.installFile("man/echeia.3", "share/man/man3/echeia.3");
 
     // Zig module: imports the translated header and wraps the static library.
     const mod = b.addModule("echeia", .{

@@ -38,6 +38,11 @@ typedef struct ech_alsa_state {
     pthread_t thread;
     int thread_started;
     _Atomic int stop;
+    /* Startup error gate: the playback thread records its first error in
+     * error[], then only publishes it once startup has committed. */
+    _Atomic int failed;
+    _Atomic int active;
+    char error[ECH_REASON_CAPACITY];
     float *period_buffer;
     snd_pcm_uframes_t frames;
     uint32_t rate;
@@ -46,10 +51,18 @@ typedef struct ech_alsa_state {
 
 static void alsa_report_code(ech_alsa_state *st, const char *context,
                              int code) {
-    char message[ECH_REASON_CAPACITY];
-    snprintf(message, sizeof(message), "alsa: %s: %s", context,
-             snd_strerror(code));
-    ech_backend_report_error(st->engine, message);
+    if (atomic_load_explicit(&st->failed, memory_order_relaxed) == 0) {
+        snprintf(st->error, sizeof(st->error), "alsa: %s: %s", context,
+                 snd_strerror(code));
+        atomic_store_explicit(&st->failed, 1, memory_order_seq_cst);
+    }
+    /* Sequence both sides with seq_cst so either this thread observes the
+     * committed active flag or alsa_start() observes failed and reports. */
+    if (atomic_load_explicit(&st->active, memory_order_seq_cst) != 0) {
+        ech_backend_report_error(
+            st->engine,
+            st->error[0] ? st->error : "alsa: unrecoverable playback error");
+    }
 }
 
 static void alsa_close_wake(ech_alsa_state *st) {
@@ -202,6 +215,8 @@ static int alsa_start(ech *engine, char *err, size_t err_cap) {
     st->wake_pipe[0] = -1;
     st->wake_pipe[1] = -1;
     atomic_init(&st->stop, 0);
+    atomic_init(&st->failed, 0);
+    atomic_init(&st->active, 0);
 
     const char *device = engine->config.device && engine->config.device[0]
                              ? engine->config.device
@@ -357,6 +372,11 @@ static int alsa_start(ech *engine, char *err, size_t err_cap) {
         return -1;
     }
 
+    /* Commit negotiated capabilities before the audio thread can read them.
+     * ech_try_start_backend() rolls caps back if startup still fails below. */
+    engine->caps.sample_rate = actual_rate;
+    engine->caps.buffer_frames = (uint32_t)actual_period;
+
     rc = pthread_create(&st->thread, NULL, alsa_thread_main, st);
     if (rc != 0) {
         if (err && err_cap) {
@@ -370,9 +390,13 @@ static int alsa_start(ech *engine, char *err, size_t err_cap) {
         return -1;
     }
     st->thread_started = 1;
-    engine->caps.sample_rate = actual_rate;
-    engine->caps.buffer_frames = (uint32_t)actual_period;
     engine->backend = st;
+    atomic_store_explicit(&st->active, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&st->failed, memory_order_seq_cst) != 0) {
+        ech_backend_report_error(
+            engine,
+            st->error[0] ? st->error : "alsa: unrecoverable playback error");
+    }
     return 0;
 }
 
@@ -380,6 +404,7 @@ static void alsa_stop(ech *engine) {
     ech_alsa_state *st = (ech_alsa_state *)engine->backend;
     if (!st) return;
     engine->backend = NULL;
+    atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
     atomic_store_explicit(&st->stop, 1, memory_order_release);
     if (st->wake_pipe[1] >= 0) {
         const char byte = 1;
