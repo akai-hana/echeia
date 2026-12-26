@@ -172,8 +172,8 @@ documentation accordingly.
 - Voice ids are monotonic 64-bit values starting at 1; 0 is invalid. In
   practice ids are not reused, but if the 64-bit counter wraps, ids resume at
   1 and skip 0.
-- Current release: 0.3.0. The API is still pre-1.0; minor releases may
-  include breaking changes.
+- Current release: 1.0.0. The 1.x public API is stable; incompatible API
+  changes require a new major version.
 
 **Backend limitations**
 
