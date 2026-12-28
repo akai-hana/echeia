@@ -359,7 +359,6 @@ if(ECHEIA_BUILD_TESTS)
             "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
             "-DCOMPILER=${CMAKE_C_COMPILER}"
             "-DCOMPILER_ID=${CMAKE_C_COMPILER_ID}"
-            "-DCOMPILER_INCLUDE_DIRS=${CMAKE_C_IMPLICIT_INCLUDE_DIRECTORIES}"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/header-check"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_headers.cmake"
     )

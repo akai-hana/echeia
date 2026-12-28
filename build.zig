@@ -23,7 +23,7 @@ fn addSources(
     module.addCSourceFiles(.{ .files = files, .flags = flags });
 }
 
-const version = "2.0.0";
+const version = "2.0.1";
 
 fn installPackagingFiles(
     b: *std.Build,

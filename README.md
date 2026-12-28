@@ -4,7 +4,7 @@ Echeia is a small, portable C11 audio transport with replaceable renderers. It
 targets applications that generate audio on a producer thread or ahead of time
 and need deterministic, allocation-free rendering on an audio thread.
 
-**Current release: 2.0.0**
+**Current release: 2.0.1**
 
 ## Design
 
