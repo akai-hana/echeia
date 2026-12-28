@@ -79,9 +79,9 @@ jobs:
           export PKG_CONFIG_PATH="$RUNNER_TEMP/echeia-prefix/lib/pkgconfig"
           pkg-config --modversion echeia
           cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
-            examples/custom_renderer.c -o "$RUNNER_TEMP/custom-consumer" \
+            examples/custom_renderer.c -o "$RUNNER_TEMP/pkg-custom-consumer" \
             $(pkg-config --cflags --libs --static echeia)
-          "$RUNNER_TEMP/custom-consumer"
+          "$RUNNER_TEMP/pkg-custom-consumer"
       - name: Installed custom-renderer consumer (CMake package)
         run: |
           mkdir -p "$RUNNER_TEMP/custom-consumer"

@@ -28,7 +28,6 @@ const ech_backend_ops *ech_wasapi_backend_factory(void) { return NULL; }
 #endif
 
 #include <windows.h>
-#include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <ksmedia.h>
@@ -42,6 +41,30 @@ const ech_backend_ops *ech_wasapi_backend_factory(void) { return NULL; }
 #include <string.h>
 
 #define ECH_WASAPI_ERROR_CAP 256u
+/* Keep the handful of WASAPI GUIDs local so C11 builds do not depend on
+ * initguid.h / uuid.lib symbol emission quirks across Windows toolchains. */
+static const GUID ech_guid_clsid_mmdevice_enumerator = {
+    0xbcde0395, 0xe52f, 0x467c, { 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e }
+};
+static const GUID ech_guid_iid_mmdevice_enumerator = {
+    0xa95664d2, 0x9614, 0x4f35, { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 }
+};
+static const GUID ech_guid_iid_iaudio_client = {
+    0x1cb9ad4c, 0xdbfa, 0x4c32, { 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 }
+};
+static const GUID ech_guid_iid_iaudio_client3 = {
+    0x7ed4ee07, 0x8e67, 0x4cd4, { 0x8c, 0x1a, 0x2b, 0x7a, 0x59, 0x87, 0xad, 0x42 }
+};
+static const GUID ech_guid_iid_iaudio_render_client = {
+    0xf294acfc, 0x3146, 0x4483, { 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 }
+};
+static const GUID ech_guid_ksdataformat_subtype_pcm = {
+    0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+};
+static const GUID ech_guid_ksdataformat_subtype_ieee_float = {
+    0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+};
+
 #define ECH_WAVE_FORMAT_PCM 0x0001u
 #define ECH_WAVE_FORMAT_IEEE_FLOAT 0x0003u
 #define ECH_WAVE_FORMAT_EXTENSIBLE 0xfffeu
@@ -142,10 +165,10 @@ static int wasapi_format_kind(const WAVEFORMATEX *fmt) {
         const WAVEFORMATEXTENSIBLE *ext =
             (const WAVEFORMATEXTENSIBLE *)fmt;
         if (IsEqualGUID(&ext->SubFormat,
-                        &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) {
+                        &ech_guid_ksdataformat_subtype_ieee_float)) {
             subformat_tag = ECH_WAVE_FORMAT_IEEE_FLOAT;
         } else if (IsEqualGUID(&ext->SubFormat,
-                               &KSDATAFORMAT_SUBTYPE_PCM)) {
+                               &ech_guid_ksdataformat_subtype_pcm)) {
             subformat_tag = ECH_WAVE_FORMAT_PCM;
         } else {
             return -1;
@@ -212,8 +235,8 @@ static int wasapi_setup_stream(ech_wasapi_state *st) {
     HRESULT hr;
     const char *device_name = st->config.device;
 
-    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                          &IID_IMMDeviceEnumerator,
+    hr = CoCreateInstance(&ech_guid_clsid_mmdevice_enumerator, NULL, CLSCTX_ALL,
+                          &ech_guid_iid_mmdevice_enumerator,
                           (void **)&st->enumerator);
     if (FAILED(hr)) {
         wasapi_set_error(st, "CoCreateInstance(MMDeviceEnumerator)", hr);
@@ -246,7 +269,7 @@ static int wasapi_setup_stream(ech_wasapi_state *st) {
         }
     }
 
-    hr = st->device->lpVtbl->Activate(st->device, &IID_IAudioClient,
+    hr = st->device->lpVtbl->Activate(st->device, &ech_guid_iid_iaudio_client,
                                       CLSCTX_ALL, NULL,
                                       (void **)&st->client);
     if (FAILED(hr)) {
@@ -274,7 +297,7 @@ static int wasapi_setup_stream(ech_wasapi_state *st) {
         (WORD)(sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX));
     requested.Samples.wValidBitsPerSample = 32;
     requested.dwChannelMask = 3u;
-    requested.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    requested.SubFormat = ech_guid_ksdataformat_subtype_ieee_float;
 
     WAVEFORMATEX *closest = NULL;
     hr = st->client->lpVtbl->IsFormatSupported(
@@ -338,7 +361,7 @@ static int wasapi_setup_stream(ech_wasapi_state *st) {
     int initialized = 0;
     IAudioClient3 *client3 = NULL;
     hr = st->client->lpVtbl->QueryInterface(
-        st->client, &IID_IAudioClient3, (void **)&client3);
+        st->client, &ech_guid_iid_iaudio_client3, (void **)&client3);
     if (SUCCEEDED(hr) && client3) {
         UINT32 default_period = 0, fundamental = 0;
         UINT32 min_period = 0, max_period = 0;
@@ -412,7 +435,7 @@ static int wasapi_setup_stream(ech_wasapi_state *st) {
     }
 
     hr = st->client->lpVtbl->GetService(
-        st->client, &IID_IAudioRenderClient, (void **)&st->render);
+        st->client, &ech_guid_iid_iaudio_render_client, (void **)&st->render);
     if (FAILED(hr)) {
         wasapi_set_error(st, "GetService(IAudioRenderClient)", hr);
         return -1;

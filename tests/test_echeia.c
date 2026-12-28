@@ -767,11 +767,11 @@ static void test_offline_timing(void) {
     ech *n = make_offline(2);
     CHECK(n != NULL);
     if (n) {
-        float small[2] = { 0 };
+        float small_buf[2] = { 0 };
         CHECK(ech_offline_render(n, NULL, 1, 0) == ECH_ERR_INVALID);
         CHECK(ech_offline_render(n, NULL, 0, 0) == ECH_ERR_INVALID);
-        CHECK(ech_offline_render(n, small, 0, 0) == ECH_OK);
-        CHECK(ech_offline_render(n, small, ECH_MAX_RENDER_FRAMES + 1u,
+        CHECK(ech_offline_render(n, small_buf, 0, 0) == ECH_OK);
+        CHECK(ech_offline_render(n, small_buf, ECH_MAX_RENDER_FRAMES + 1u,
                                  0) == ECH_ERR_INVALID);
         ech_destroy(n);
     }
@@ -1786,10 +1786,10 @@ static void test_master_sanitize_and_process(void) {
     ech_master_process(buf + 6, 1, -INFINITY);
     CHECK(buf[6] == 0.0f && buf[7] == 0.0f);
 
-    float small[2] = { 0.25f, -0.25f };
-    ech_master_process(small, 1, INFINITY);
-    CHECK_NEAR(small[0], 1.0f, 1e-6);
-    CHECK_NEAR(small[1], -1.0f, 1e-6);
+    float small_buf[2] = { 0.25f, -0.25f };
+    ech_master_process(small_buf, 1, INFINITY);
+    CHECK_NEAR(small_buf[0], 1.0f, 1e-6);
+    CHECK_NEAR(small_buf[1], -1.0f, 1e-6);
 }
 
 #endif /* TEST_HAVE_DEFAULT_RENDERER */
