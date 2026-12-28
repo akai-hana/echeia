@@ -10,4 +10,4 @@ Version: @PROJECT_VERSION@
 Requires.private: @ECHEIA_PC_REQUIRES_PRIVATE_STRING@
 Libs: -L${libdir} -lecheia
 Libs.private: @ECHEIA_PC_LIBS_PRIVATE@
-Cflags: -I${includedir}
+Cflags: -I${includedir} @ECHEIA_PC_CFLAGS@

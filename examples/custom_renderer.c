@@ -6,10 +6,10 @@
  *   cmake -S . -B build && cmake --build build
  *
  * The renderer writes a quiet square wave and counts events. It advertises
- * ECH_RENDERER_CAP_PCM_SOURCES so legacy ech_play/stop/update calls are also
+ * ECH_RENDERER_CAP_PCM_SOURCES so the built-in voice API commands are also
  * delivered as renderer events (this example only counts them).
  */
-#include <echeia.h>
+#include <echeia_all.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -22,9 +22,13 @@ typedef struct example_renderer {
     float phase_step;
 } example_renderer;
 
-static int example_init(void *state, const ech_renderer_init *cfg,
+static int example_init(void **state, const ech_renderer_init *cfg,
                         ech_renderer_info *info, char *err, size_t err_cap) {
-    example_renderer *r = (example_renderer *)state;
+    example_renderer *r = (example_renderer *)*state;
+    if (!r) {
+        if (err && err_cap) snprintf(err, err_cap, "missing renderer state");
+        return -1;
+    }
     if (cfg->abi_version != ECH_RENDERER_ABI_VERSION ||
         cfg->channels != 2u ||
         cfg->format != ECH_RENDER_FORMAT_F32_INTERLEAVED ||
@@ -34,6 +38,8 @@ static int example_init(void *state, const ech_renderer_init *cfg,
     }
     r->phase = 0.0f;
     r->phase_step = 440.0f / (float)cfg->sample_rate;
+    info->format = ECH_RENDER_FORMAT_F32_INTERLEAVED;
+    info->channels = 2u;
     info->max_block_frames = 64u; /* transport splits larger periods */
     info->preferred_block_frames = cfg->buffer_frames;
     info->caps = ECH_RENDERER_CAP_PCM_SOURCES;
@@ -85,9 +91,11 @@ int main(void) {
     config.backend = ECH_BACKEND_OFFLINE;
     config.buffer_frames = 128;
 
-    ech *engine = ech_create_with_renderer(&config, &renderer);
+    char error[256];
+    ech *engine =
+        ech_create_with_renderer_ex(&config, &renderer, error, sizeof(error));
     if (!engine) {
-        fprintf(stderr, "engine or renderer creation failed\n");
+        fprintf(stderr, "engine or renderer creation failed: %s\n", error);
         return 1;
     }
 

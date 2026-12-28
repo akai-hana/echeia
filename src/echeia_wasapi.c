@@ -4,14 +4,17 @@
  *
  * All COM setup and teardown happen on the dedicated playback thread. On
  * Windows 10+ the backend prefers IAudioClient3 shared streams with an engine
- * period close to the requested buffer size, falling back to the legacy
+ * period close to the requested buffer size, falling back to the
  * IAudioClient event-driven shared stream. The playback thread waits on the
- * buffer-ready and stop events, renders directly with ech_core_render into a
+ * buffer-ready and stop events, renders through the host callback into a
  * preallocated float stereo buffer, and converts to the negotiated device
  * format (F32, S16, or S32) without allocating.
  */
+#include "echeia_backend.h"
+
 #if !defined(_WIN32) || !defined(ECHEIA_HAS_WASAPI)
 typedef int ech_wasapi_unused_translation_unit;
+const ech_backend_ops *ech_wasapi_backend_factory(void) { return NULL; }
 #else
 
 #if !defined(WIN32_LEAN_AND_MEAN)
@@ -24,19 +27,24 @@ typedef int ech_wasapi_unused_translation_unit;
 #define NTDDI_VERSION 0x0A000000
 #endif
 
-#include "echeia_internal.h"
-
 #include <windows.h>
 #include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <ksmedia.h>
 #include <objbase.h>
+#include <float.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define ECH_WASAPI_ERROR_CAP 256u
+#define ECH_WAVE_FORMAT_PCM 0x0001u
+#define ECH_WAVE_FORMAT_IEEE_FLOAT 0x0003u
+#define ECH_WAVE_FORMAT_EXTENSIBLE 0xfffeu
 
 enum {
     ECH_WASAPI_F32 = 0,
@@ -44,8 +52,58 @@ enum {
     ECH_WASAPI_S32 = 2
 };
 
+enum ech_wave_format_kind {
+    ECH_WAVE_UNKNOWN = 0,
+    ECH_WAVE_F32 = 1,
+    ECH_WAVE_S16 = 2,
+    ECH_WAVE_S32 = 3
+};
+
+static inline float wasapi_clean_f32(float value) {
+    if (!isfinite(value)) return 0.0f;
+    if (value > -FLT_MIN && value < FLT_MIN) return 0.0f;
+    return value;
+}
+
+static inline int16_t wasapi_float_to_s16(float value) {
+    if (isnan(value)) return 0;
+    const double scaled = (double)value * 32768.0;
+    if (scaled >= 32767.0) return INT16_MAX;
+    if (scaled <= -32768.0) return INT16_MIN;
+    return (int16_t)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+}
+
+static inline int32_t wasapi_float_to_s32(float value) {
+    if (isnan(value)) return 0;
+    const double scaled = (double)value * 2147483648.0;
+    if (scaled >= 2147483647.0) return INT32_MAX;
+    if (scaled <= -2147483648.0) return INT32_MIN;
+    return (int32_t)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+}
+
+static enum ech_wave_format_kind wasapi_classify_wave_format(
+    uint16_t format_tag, uint16_t bits_per_sample, uint16_t cb_size,
+    uint32_t extensible_subformat_tag) {
+    uint16_t base_tag = format_tag;
+    if (format_tag == ECH_WAVE_FORMAT_EXTENSIBLE) {
+        if (cb_size < 22u) return ECH_WAVE_UNKNOWN;
+        base_tag = (uint16_t)extensible_subformat_tag;
+    }
+    if (base_tag == ECH_WAVE_FORMAT_IEEE_FLOAT && bits_per_sample == 32u) {
+        return ECH_WAVE_F32;
+    }
+    if (base_tag == ECH_WAVE_FORMAT_PCM && bits_per_sample == 16u) {
+        return ECH_WAVE_S16;
+    }
+    if (base_tag == ECH_WAVE_FORMAT_PCM && bits_per_sample == 32u) {
+        return ECH_WAVE_S32;
+    }
+    return ECH_WAVE_UNKNOWN;
+}
+
 typedef struct ech_wasapi_state {
-    ech *engine;
+    ech_backend_host host;
+    ech_backend_config config;
     IMMDeviceEnumerator *enumerator;
     IMMDevice *device;
     IAudioClient *client;
@@ -62,7 +120,7 @@ typedef struct ech_wasapi_state {
     HANDLE activate_event;
     HANDLE thread;
     _Atomic int setup_ok;
-    char error[ECH_REASON_CAPACITY];
+    char error[ECH_WASAPI_ERROR_CAP];
     _Atomic int stop;
     _Atomic int active;
     _Atomic int started;
@@ -93,7 +151,7 @@ static int wasapi_format_kind(const WAVEFORMATEX *fmt) {
             return -1;
         }
     }
-    const ech_wave_format_kind kind = ech_classify_wave_format(
+    const enum ech_wave_format_kind kind = wasapi_classify_wave_format(
         fmt->wFormatTag, fmt->wBitsPerSample, fmt->cbSize, subformat_tag);
     switch (kind) {
     case ECH_WAVE_F32:
@@ -131,28 +189,28 @@ static void wasapi_convert(const float *src, UINT32 frames, BYTE *dst,
     const size_t count = (size_t)frames * 2u;
     if (kind == ECH_WASAPI_F32) {
         for (size_t i = 0; i < count; ++i) {
-            ((float *)dst)[i] = ech_clean_f32(src[i]);
+            ((float *)dst)[i] = wasapi_clean_f32(src[i]);
         }
         return;
     }
     if (kind == ECH_WASAPI_S16) {
         int16_t *out = (int16_t *)dst;
         for (size_t i = 0; i < count; ++i) {
-            out[i] = ech_float_to_s16(ech_clean_f32(src[i]));
+            out[i] = wasapi_float_to_s16(wasapi_clean_f32(src[i]));
         }
         return;
     }
     if (kind == ECH_WASAPI_S32) {
         int32_t *out = (int32_t *)dst;
         for (size_t i = 0; i < count; ++i) {
-            out[i] = ech_float_to_s32(ech_clean_f32(src[i]));
+            out[i] = wasapi_float_to_s32(wasapi_clean_f32(src[i]));
         }
     }
 }
 
-static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
+static int wasapi_setup_stream(ech_wasapi_state *st) {
     HRESULT hr;
-    const char *device_name = engine->config.device;
+    const char *device_name = st->config.device;
 
     hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
                           &IID_IMMDeviceEnumerator,
@@ -207,15 +265,15 @@ static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
     memset(&requested, 0, sizeof(requested));
     requested.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
     requested.Format.nChannels = 2;
-    requested.Format.nSamplesPerSec = engine->caps.sample_rate;
+    requested.Format.nSamplesPerSec = st->config.sample_rate;
     requested.Format.wBitsPerSample = 32;
     requested.Format.nBlockAlign = 8;
     requested.Format.nAvgBytesPerSec =
-        (DWORD)engine->caps.sample_rate * 8u;
+        (DWORD)st->config.sample_rate * 8u;
     requested.Format.cbSize =
         (WORD)(sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX));
     requested.Samples.wValidBitsPerSample = 32;
-    requested.dwChannelMask = 3u; /* front left | front right */
+    requested.dwChannelMask = 3u;
     requested.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
     WAVEFORMATEX *closest = NULL;
@@ -289,7 +347,7 @@ static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
             &min_period, &max_period);
         if (SUCCEEDED(hr) && fundamental > 0 &&
             min_period >= fundamental && max_period >= min_period) {
-            UINT32 target = engine->caps.buffer_frames;
+            UINT32 target = st->config.buffer_frames;
             UINT32 period = default_period;
             if (target < min_period) {
                 period = min_period;
@@ -313,12 +371,10 @@ static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
 
     if (!initialized) {
         REFERENCE_TIME duration =
-            (REFERENCE_TIME)(((uint64_t)engine->caps.buffer_frames *
+            (REFERENCE_TIME)(((uint64_t)st->config.buffer_frames *
                               10000000ull) /
                              st->rate);
         if (duration <= 0) duration = 100000;
-        /* The legacy shared-mode event-driven path requires a buffer at
-         * least as large as the device's default engine period. */
         REFERENCE_TIME default_period = 0;
         REFERENCE_TIME min_period = 0;
         if (SUCCEEDED(st->client->lpVtbl->GetDevicePeriod(
@@ -368,9 +424,6 @@ static int wasapi_setup_stream(ech_wasapi_state *st, ech *engine) {
         snprintf(st->error, sizeof(st->error), "wasapi: out of memory");
         return -1;
     }
-
-    engine->caps.sample_rate = st->rate;
-    engine->caps.buffer_frames = st->buffer_frames;
     return 0;
 }
 
@@ -386,7 +439,7 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
         return 1;
     }
 
-    if (wasapi_setup_stream(st, st->engine) != 0) {
+    if (wasapi_setup_stream(st) != 0) {
         SetEvent(st->ready_event);
         wasapi_release_com(st);
         CoUninitialize();
@@ -397,7 +450,6 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
     SetEvent(st->ready_event);
 
     int runtime_error = 0;
-    /* Do not touch or render the stream until activate() starts it. */
     while (!atomic_load_explicit(&st->stop, memory_order_acquire) &&
            !atomic_load_explicit(&st->active, memory_order_acquire)) {
         HANDLE gate[2] = { st->stop_event, st->activate_event };
@@ -452,8 +504,8 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
         uint64_t anchor = ech_now_ns();
         anchor += (uint64_t)padding * 1000000000ull / (uint64_t)st->rate;
 
-        (void)ech_transport_render(st->engine, st->mix_buffer, frames,
-                                      anchor);
+        (void)st->host.render(st->host.context, st->mix_buffer, frames,
+                              anchor);
 
         BYTE *device_data = NULL;
         hr = st->render->lpVtbl->GetBuffer(st->render, frames,
@@ -476,8 +528,9 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
     }
 
     if (runtime_error) {
-        ech_backend_report_error(
-            st->engine, st->error[0] ? st->error : "wasapi: playback failed");
+        st->host.report_error(
+            st->host.context,
+            st->error[0] ? st->error : "wasapi: playback failed");
     }
     if (st->client &&
         atomic_load_explicit(&st->started, memory_order_acquire)) {
@@ -500,13 +553,18 @@ static void wasapi_free_state(ech_wasapi_state *st) {
     free(st);
 }
 
-static int wasapi_prepare(ech *engine, char *err, size_t err_cap) {
+static int wasapi_prepare(const ech_backend_config *config,
+                          const ech_backend_host *host,
+                          ech_backend_caps *caps, void **state_out,
+                          char *err, size_t err_cap) {
+    if (!config || !host || !caps || !state_out) return -1;
     ech_wasapi_state *st = (ech_wasapi_state *)calloc(1, sizeof(*st));
     if (!st) {
         if (err && err_cap) snprintf(err, err_cap, "wasapi: out of memory");
         return -1;
     }
-    st->engine = engine;
+    st->host = *host;
+    st->config = *config;
     atomic_init(&st->stop, 0);
     atomic_init(&st->setup_ok, 0);
     atomic_init(&st->active, 0);
@@ -534,9 +592,6 @@ static int wasapi_prepare(ech *engine, char *err, size_t err_cap) {
         return -1;
     }
 
-    /* COM/device initialization may block; ech_create() documents that it
-     * waits for the playback thread to complete setup or fail. Every failure
-     * path signals ready_event and exits the worker before this join. */
     const DWORD wait = WaitForSingleObject(st->ready_event, INFINITE);
     const int ok = wait == WAIT_OBJECT_0 &&
                    atomic_load_explicit(&st->setup_ok,
@@ -555,12 +610,14 @@ static int wasapi_prepare(ech *engine, char *err, size_t err_cap) {
         return -1;
     }
 
-    engine->backend = st;
+    caps->sample_rate = st->rate;
+    caps->buffer_frames = st->buffer_frames;
+    *state_out = st;
     return 0;
 }
 
-static int wasapi_activate(ech *engine, char *err, size_t err_cap) {
-    ech_wasapi_state *st = (ech_wasapi_state *)engine->backend;
+static int wasapi_activate(void *state, char *err, size_t err_cap) {
+    ech_wasapi_state *st = (ech_wasapi_state *)state;
     if (!st || !st->client) return -1;
     HRESULT hr = st->client->lpVtbl->Start(st->client);
     if (FAILED(hr)) {
@@ -577,8 +634,8 @@ static int wasapi_activate(ech *engine, char *err, size_t err_cap) {
     return 0;
 }
 
-static void wasapi_stop(ech *engine) {
-    ech_wasapi_state *st = (ech_wasapi_state *)engine->backend;
+static void wasapi_stop(void *state) {
+    ech_wasapi_state *st = (ech_wasapi_state *)state;
     if (!st) return;
     atomic_store_explicit(&st->active, 0, memory_order_release);
     atomic_store_explicit(&st->stop, 1, memory_order_release);
@@ -589,20 +646,23 @@ static void wasapi_stop(ech *engine) {
     }
 }
 
-static void wasapi_dispose(ech *engine) {
-    ech_wasapi_state *st = (ech_wasapi_state *)engine->backend;
+static void wasapi_destroy(void *state) {
+    ech_wasapi_state *st = (ech_wasapi_state *)state;
     if (!st) return;
-    wasapi_stop(engine);
-    engine->backend = NULL;
+    wasapi_stop(st);
     wasapi_free_state(st);
 }
 
-const ech_backend_ops ech_wasapi_ops = {
+static const ech_backend_ops ech_wasapi_ops = {
     "wasapi",
     wasapi_prepare,
     wasapi_activate,
     wasapi_stop,
-    wasapi_dispose,
+    wasapi_destroy,
 };
+
+const ech_backend_ops *ech_wasapi_backend_factory(void) {
+    return &ech_wasapi_ops;
+}
 
 #endif /* _WIN32 && ECHEIA_HAS_WASAPI */

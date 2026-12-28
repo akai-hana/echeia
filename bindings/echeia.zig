@@ -10,6 +10,12 @@ pub const c = @import("echeia_c");
 
 pub const Engine = c.ech;
 pub const Backend = c.ech_backend;
+pub const EngineStatus = c.ech_engine_status;
+pub const BackendConfig = c.ech_backend_config;
+pub const BackendCaps = c.ech_backend_caps;
+pub const BackendHost = c.ech_backend_host;
+pub const BackendOps = c.ech_backend_ops;
+pub const BackendDescriptor = c.ech_backend_descriptor;
 pub const Capabilities = c.ech_capabilities;
 pub const Config = c.ech_config;
 pub const Vec3 = c.ech_vec3;
@@ -23,8 +29,12 @@ pub const RenderRenderer = c.ech_renderer;
 pub const RendererInit = c.ech_renderer_init;
 pub const RendererInfo = c.ech_renderer_info;
 pub const RenderBlock = c.ech_render_block;
+pub const RendererStats = c.ech_renderer_stats;
+pub const renderer_abi_version: u32 = c.ECH_RENDERER_ABI_VERSION;
 pub const render_event_payload_max: u32 = c.ECH_RENDER_EVENT_PAYLOAD_MAX;
 pub const renderer_cap_pcm_sources: u32 = c.ECH_RENDERER_CAP_PCM_SOURCES;
+pub const render_format_f32_interleaved: u32 = c.ECH_RENDER_FORMAT_F32_INTERLEAVED;
+pub const render_event_user_min: u32 = c.ECH_RENDER_EVENT_USER_MIN;
 
 pub const backend_none: Backend = c.ECH_BACKEND_NONE;
 pub const backend_auto: Backend = c.ECH_BACKEND_AUTO;
@@ -33,6 +43,18 @@ pub const backend_alsa: Backend = c.ECH_BACKEND_ALSA;
 pub const backend_wasapi: Backend = c.ECH_BACKEND_WASAPI;
 pub const backend_coreaudio: Backend = c.ECH_BACKEND_COREAUDIO;
 pub const backend_offline: Backend = c.ECH_BACKEND_OFFLINE;
+pub const backend_custom_min: Backend = c.ECH_BACKEND_CUSTOM_MIN;
+
+pub const status_initialized: EngineStatus = c.ECH_STATUS_INITIALIZED;
+pub const status_silent: EngineStatus = c.ECH_STATUS_SILENT;
+pub const status_fallback: EngineStatus = c.ECH_STATUS_FALLBACK;
+pub const status_renderer_failed: EngineStatus = c.ECH_STATUS_RENDERER_FAILED;
+
+pub const feature_offline: u32 = c.ECH_BACKEND_FEATURE_OFFLINE;
+pub const feature_realtime: u32 = c.ECH_BACKEND_FEATURE_REALTIME;
+pub const feature_device_selection: u32 = c.ECH_BACKEND_FEATURE_DEVICE_SELECTION;
+pub const feature_hotplug: u32 = c.ECH_BACKEND_FEATURE_HOTPLUG;
+pub const feature_renderer_info: u32 = c.ECH_BACKEND_FEATURE_RENDERER_INFO;
 
 pub const update_position: u32 = c.ECH_UPDATE_POSITION;
 pub const update_gain: u32 = c.ECH_UPDATE_GAIN;
@@ -47,6 +69,7 @@ pub const version_major: u32 = c.ECH_VERSION_MAJOR;
 pub const version_minor: u32 = c.ECH_VERSION_MINOR;
 pub const version_patch: u32 = c.ECH_VERSION_PATCH;
 pub const version_string: []const u8 = c.ECH_VERSION_STRING;
+pub const has_default_renderer: bool = c.ECHEIA_HAS_DEFAULT_RENDERER != 0;
 
 pub fn defaultConfig() Config {
     return c.ech_config_default();
@@ -63,10 +86,24 @@ pub fn create(config: ?*const Config) ?*Engine {
     return c.ech_create(raw);
 }
 
+/// Like `create`, writing a diagnostic message into `err_buf` on failure.
+pub fn createEx(config: ?*const Config, err_buf: []u8) ?*Engine {
+    const raw: [*c]const Config = if (config) |ptr| ptr else null;
+    const err_ptr: [*c]u8 = if (err_buf.len == 0) null else err_buf.ptr;
+    return c.ech_create_ex(raw, err_ptr, err_buf.len);
+}
+
 pub fn createWithRenderer(config: ?*const Config, renderer: ?*const RenderRenderer) ?*Engine {
     const raw: [*c]const Config = if (config) |ptr| ptr else null;
     const rend: [*c]const RenderRenderer = if (renderer) |ptr| ptr else null;
     return c.ech_create_with_renderer(raw, rend);
+}
+
+pub fn createWithRendererEx(config: ?*const Config, renderer: ?*const RenderRenderer, err_buf: []u8) ?*Engine {
+    const raw: [*c]const Config = if (config) |ptr| ptr else null;
+    const rend: [*c]const RenderRenderer = if (renderer) |ptr| ptr else null;
+    const err_ptr: [*c]u8 = if (err_buf.len == 0) null else err_buf.ptr;
+    return c.ech_create_with_renderer_ex(raw, rend, err_ptr, err_buf.len);
 }
 
 pub fn destroy(engine: *Engine) void {
@@ -135,7 +172,7 @@ pub fn updateVoice(engine: *Engine, voice: Voice, update: *const VoiceUpdate) c_
     return c.ech_update_voice(engine, voice, update);
 }
 
-/// Number of commands rejected because the SPSC command ring was full.
+/// Number of renderer events dropped because the SPSC event ring was full.
 pub fn droppedCommands(engine: *const Engine) u64 {
     return c.ech_dropped_commands(engine);
 }

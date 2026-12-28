@@ -5,20 +5,21 @@
  * ALSA is opened non-blocking with an exact interleaved F32LE stereo stream.
  * The dedicated playback thread polls the ALSA descriptors together with a
  * self-pipe wake descriptor (for bounded stop latency), anchors the period
- * using the device delay, renders one period with ech_core_render(), and
- * writes it out (handling partial writes and underruns). It requests
- * best-effort SCHED_FIFO priority and reports unrecoverable runtime errors to
- * ech_backend_error(). All buffers are preallocated in alsa_start().
+ * using the device delay, renders one period through the host render callback,
+ * and writes it out (handling partial writes and underruns). It requests
+ * best-effort SCHED_FIFO priority and reports unrecoverable runtime errors
+ * through the host callback. All buffers are preallocated during prepare().
  */
+#include "echeia_backend.h"
+
 #if !defined(__linux__) || !defined(ECHEIA_HAS_ALSA)
 typedef int ech_alsa_unused_translation_unit;
+const ech_backend_ops *ech_alsa_backend_factory(void) { return NULL; }
 #else
 
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
-
-#include "echeia_internal.h"
 
 #include <alsa/asoundlib.h>
 #include <errno.h>
@@ -32,17 +33,18 @@ typedef int ech_alsa_unused_translation_unit;
 #include <string.h>
 #include <unistd.h>
 
+#define ECH_ALSA_ERROR_CAP 256u
+#define ECH_ALSA_MAX_AHEAD_NS 60000000000ull
+
 typedef struct ech_alsa_state {
-    ech *engine;
+    ech_backend_host host;
     snd_pcm_t *pcm;
     pthread_t thread;
     int thread_started;
     _Atomic int stop;
-    /* Startup error gate: the playback thread records its first error in
-     * error[], then only publishes it once startup has committed. */
     _Atomic int failed;
     _Atomic int active;
-    char error[ECH_REASON_CAPACITY];
+    char error[ECH_ALSA_ERROR_CAP];
     float *period_buffer;
     snd_pcm_uframes_t frames;
     uint32_t rate;
@@ -56,11 +58,9 @@ static void alsa_report_code(ech_alsa_state *st, const char *context,
                  snd_strerror(code));
         atomic_store_explicit(&st->failed, 1, memory_order_seq_cst);
     }
-    /* Sequence both sides with seq_cst so either this thread observes the
-     * committed active flag or alsa_start() observes failed and reports. */
     if (atomic_load_explicit(&st->active, memory_order_seq_cst) != 0) {
-        ech_backend_report_error(
-            st->engine,
+        st->host.report_error(
+            st->host.context,
             st->error[0] ? st->error : "alsa: unrecoverable playback error");
     }
 }
@@ -80,8 +80,6 @@ static void alsa_drain_wake(ech_alsa_state *st) {
     }
 }
 
-/* Poll ALSA descriptors plus the stop wake pipe. Returns 1 when stop was
- * requested, 0 on ready/timeout/EINTR, or a negative errno on error. */
 static int alsa_wait_ready(ech_alsa_state *st, int timeout_ms) {
     if (atomic_load_explicit(&st->stop, memory_order_acquire)) return 1;
     int count = snd_pcm_poll_descriptors_count(st->pcm);
@@ -152,14 +150,14 @@ static void *alsa_thread_main(void *arg) {
         snd_pcm_sframes_t delay = 0;
         if (snd_pcm_delay(pcm, &delay) == 0 && delay > 0) {
             const uint64_t max_frames =
-                ((uint64_t)st->rate * ECH_PW_MAX_AHEAD_NS) / 1000000000ull;
+                ((uint64_t)st->rate * ECH_ALSA_MAX_AHEAD_NS) / 1000000000ull;
             uint64_t d = (uint64_t)delay;
             if (d > max_frames) d = max_frames;
             anchor += d * 1000000000ull / st->rate;
         }
 
-        (void)ech_transport_render(st->engine, st->period_buffer,
-                                   (uint32_t)st->frames, anchor);
+        (void)st->host.render(st->host.context, st->period_buffer,
+                              (uint32_t)st->frames, anchor);
 
         snd_pcm_uframes_t offset = 0;
         int stopped = 0;
@@ -205,21 +203,24 @@ static void *alsa_thread_main(void *arg) {
     return NULL;
 }
 
-static int alsa_prepare(ech *engine, char *err, size_t err_cap) {
+static int alsa_prepare(const ech_backend_config *config,
+                        const ech_backend_host *host, ech_backend_caps *caps,
+                        void **state_out, char *err, size_t err_cap) {
+    if (!config || !host || !caps || !state_out) return -1;
     ech_alsa_state *st = (ech_alsa_state *)calloc(1, sizeof(*st));
     if (!st) {
         if (err && err_cap) snprintf(err, err_cap, "alsa: out of memory");
         return -1;
     }
-    st->engine = engine;
+    st->host = *host;
     st->wake_pipe[0] = -1;
     st->wake_pipe[1] = -1;
     atomic_init(&st->stop, 0);
     atomic_init(&st->failed, 0);
     atomic_init(&st->active, 0);
 
-    const char *device = engine->config.device && engine->config.device[0]
-                             ? engine->config.device
+    const char *device = config->device && config->device[0]
+                             ? config->device
                              : "default";
 
     int rc = snd_pcm_open(&st->pcm, device, SND_PCM_STREAM_PLAYBACK,
@@ -247,8 +248,8 @@ static int alsa_prepare(ech *engine, char *err, size_t err_cap) {
     }
 
     int dir = 0;
-    unsigned int rate = engine->caps.sample_rate;
-    snd_pcm_uframes_t frames = engine->caps.buffer_frames;
+    unsigned int rate = config->sample_rate;
+    snd_pcm_uframes_t frames = config->buffer_frames;
     unsigned int periods = 2;
 
     rc = snd_pcm_hw_params_any(st->pcm, params);
@@ -372,16 +373,14 @@ static int alsa_prepare(ech *engine, char *err, size_t err_cap) {
         return -1;
     }
 
-    /* Commit negotiated capabilities before activation can start callbacks.
-     * ech_try_start_backend() rolls caps back if activation still fails. */
-    engine->caps.sample_rate = actual_rate;
-    engine->caps.buffer_frames = (uint32_t)actual_period;
-    engine->backend = st;
+    caps->sample_rate = actual_rate;
+    caps->buffer_frames = (uint32_t)actual_period;
+    *state_out = st;
     return 0;
 }
 
-static int alsa_activate(ech *engine, char *err, size_t err_cap) {
-    ech_alsa_state *st = (ech_alsa_state *)engine->backend;
+static int alsa_activate(void *state, char *err, size_t err_cap) {
+    ech_alsa_state *st = (ech_alsa_state *)state;
     if (!st) return -1;
     atomic_store_explicit(&st->active, 1, memory_order_seq_cst);
     const int rc = pthread_create(&st->thread, NULL, alsa_thread_main, st);
@@ -395,15 +394,15 @@ static int alsa_activate(ech *engine, char *err, size_t err_cap) {
     }
     st->thread_started = 1;
     if (atomic_load_explicit(&st->failed, memory_order_seq_cst) != 0) {
-        ech_backend_report_error(
-            engine,
+        st->host.report_error(
+            st->host.context,
             st->error[0] ? st->error : "alsa: unrecoverable playback error");
     }
     return 0;
 }
 
-static void alsa_stop(ech *engine) {
-    ech_alsa_state *st = (ech_alsa_state *)engine->backend;
+static void alsa_stop(void *state) {
+    ech_alsa_state *st = (ech_alsa_state *)state;
     if (!st) return;
     atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
     atomic_store_explicit(&st->stop, 1, memory_order_release);
@@ -418,10 +417,9 @@ static void alsa_stop(ech *engine) {
     if (st->pcm) snd_pcm_drop(st->pcm);
 }
 
-static void alsa_dispose(ech *engine) {
-    ech_alsa_state *st = (ech_alsa_state *)engine->backend;
+static void alsa_destroy(void *state) {
+    ech_alsa_state *st = (ech_alsa_state *)state;
     if (!st) return;
-    engine->backend = NULL;
     atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
     atomic_store_explicit(&st->stop, 1, memory_order_release);
     if (st->wake_pipe[1] >= 0) {
@@ -442,12 +440,16 @@ static void alsa_dispose(ech *engine) {
     free(st);
 }
 
-const ech_backend_ops ech_alsa_ops = {
+static const ech_backend_ops ech_alsa_ops = {
     "alsa",
     alsa_prepare,
     alsa_activate,
     alsa_stop,
-    alsa_dispose,
+    alsa_destroy,
 };
+
+const ech_backend_ops *ech_alsa_backend_factory(void) {
+    return &ech_alsa_ops;
+}
 
 #endif /* __linux__ && ECHEIA_HAS_ALSA */

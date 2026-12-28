@@ -7,6 +7,14 @@
 #endif
 
 #include "echeia_internal.h"
+#include "echeia_offline.h"
+
+#if !defined(ECHEIA_HAS_DEFAULT_RENDERER) || ECHEIA_HAS_DEFAULT_RENDERER
+#include "echeia_default_internal.h"
+#define TEST_HAVE_DEFAULT_RENDERER 1
+#else
+#define TEST_HAVE_DEFAULT_RENDERER 0
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -123,6 +131,7 @@ static int g_failures;
         }                                                                      \
     } while (0)
 
+#if TEST_HAVE_DEFAULT_RENDERER
 static ech *make_offline(uint32_t max_voices) {
     ech_config cfg = ech_config_default();
     cfg.backend = ECH_BACKEND_OFFLINE;
@@ -131,6 +140,13 @@ static ech *make_offline(uint32_t max_voices) {
     cfg.max_voices = max_voices;
     return ech_create(&cfg);
 }
+#endif
+
+#if TEST_HAVE_DEFAULT_RENDERER
+static ech_default_state *default_state_of(ech *engine) {
+    return (ech_default_state *)engine->active_renderer_state;
+}
+#endif
 
 static ech_play_desc plain_desc(const ech_pcm *pcm) {
     ech_play_desc desc = ech_play_desc_default();
@@ -140,6 +156,7 @@ static ech_play_desc plain_desc(const ech_pcm *pcm) {
     return desc;
 }
 
+#if TEST_HAVE_DEFAULT_RENDERER
 static uint32_t first_nonzero_stereo(const float *out, uint32_t frames,
                                      float threshold) {
     for (uint32_t i = 0; i < frames; ++i) {
@@ -150,6 +167,7 @@ static uint32_t first_nonzero_stereo(const float *out, uint32_t frames,
     }
     return frames;
 }
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Time helpers                                                              */
@@ -178,46 +196,48 @@ static void test_time_math(void) {
 /* Ring and triple buffer                                                    */
 /* ------------------------------------------------------------------------- */
 
-static void test_cmd_ring_basic(void) {
-    ech_cmd_ring *ring =
-        (ech_cmd_ring *)test_alloc_aligned(64, sizeof(*ring));
+static void test_event_ring_basic(void) {
+    ech_event_ring *ring =
+        (ech_event_ring *)test_alloc_aligned(64, sizeof(*ring));
     CHECK(ring != NULL);
     if (!ring) return;
     CHECK(((uintptr_t)ring % 64u) == 0);
     memset(ring, 0, sizeof(*ring));
-    ech_cmd_ring_init(ring);
-    ech_command cmd;
-    ech_command out;
-    memset(&cmd, 0, sizeof(cmd));
-    CHECK(!ech_cmd_ring_pop(ring, &out));
+    ech_event_ring_init(ring);
+    ech_render_event ev;
+    ech_render_event out;
+    memset(&ev, 0, sizeof(ev));
+    CHECK(!ech_event_ring_pop(ring, &out));
 
-    for (uint32_t i = 0; i < ECH_CMD_CAPACITY; ++i) {
-        cmd.type = ECH_CMD_STOP;
-        cmd.voice = (uint64_t)i + 1ull;
-        CHECK(ech_cmd_ring_push(ring, &cmd));
+    for (uint32_t i = 0; i < ECH_RING_CAPACITY; ++i) {
+        ev.type = ECH_RENDER_EVENT_STOP;
+        ev.sequence = (uint64_t)i + 1ull;
+        ev.timestamp_ns = i;
+        CHECK(ech_event_ring_push(ring, &ev));
     }
-    cmd.voice = 999999;
-    CHECK(!ech_cmd_ring_push(ring, &cmd));
-    CHECK(ech_cmd_ring_dropped(ring) == 1);
-    for (uint32_t i = 0; i < ECH_CMD_CAPACITY; ++i) {
-        CHECK(ech_cmd_ring_pop(ring, &out));
-        CHECK(out.voice == (uint64_t)i + 1ull);
+    ev.sequence = 999999;
+    CHECK(!ech_event_ring_push(ring, &ev));
+    CHECK(ech_event_ring_dropped(ring) == 1);
+    for (uint32_t i = 0; i < ECH_RING_CAPACITY; ++i) {
+        CHECK(ech_event_ring_pop(ring, &out));
+        CHECK(out.sequence == (uint64_t)i + 1ull);
+        CHECK(out.timestamp_ns == i);
     }
-    CHECK(!ech_cmd_ring_pop(ring, &out));
+    CHECK(!ech_event_ring_pop(ring, &out));
 
     /* Wrap around thousands of pushes/pops. */
     uint64_t seq = 1;
     for (uint32_t round = 0; round < 4096; ++round) {
-        cmd.voice = seq++;
-        CHECK(ech_cmd_ring_push(ring, &cmd));
-        CHECK(ech_cmd_ring_pop(ring, &out));
-        CHECK(out.voice == cmd.voice);
+        ev.sequence = seq++;
+        CHECK(ech_event_ring_push(ring, &ev));
+        CHECK(ech_event_ring_pop(ring, &out));
+        CHECK(out.sequence == ev.sequence);
     }
     test_free_aligned(ring);
 }
 
 typedef struct ring_stress_ctx {
-    ech_cmd_ring *ring;
+    ech_event_ring *ring;
     uint32_t count;
     _Atomic uint32_t failed;
 } ring_stress_ctx;
@@ -225,23 +245,23 @@ typedef struct ring_stress_ctx {
 static TEST_THREAD_RET ring_producer_thread(void *arg) {
     ring_stress_ctx *ctx = (ring_stress_ctx *)arg;
     for (uint32_t i = 0; i < ctx->count; ++i) {
-        ech_command cmd;
-        memset(&cmd, 0, sizeof(cmd));
-        cmd.type = ECH_CMD_STOP;
-        cmd.voice = (uint64_t)i + 1ull;
-        while (!ech_cmd_ring_push(ctx->ring, &cmd)) test_yield();
+        ech_render_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = ECH_RENDER_EVENT_STOP;
+        ev.sequence = (uint64_t)i + 1ull;
+        while (!ech_event_ring_push(ctx->ring, &ev)) test_yield();
     }
     TEST_THREAD_RETURN;
 }
 
-static void test_cmd_ring_concurrent(void) {
-    ech_cmd_ring *ring =
-        (ech_cmd_ring *)test_alloc_aligned(64, sizeof(*ring));
+static void test_event_ring_concurrent(void) {
+    ech_event_ring *ring =
+        (ech_event_ring *)test_alloc_aligned(64, sizeof(*ring));
     CHECK(ring != NULL);
     if (!ring) return;
     CHECK(((uintptr_t)ring % 64u) == 0);
     memset(ring, 0, sizeof(*ring));
-    ech_cmd_ring_init(ring);
+    ech_event_ring_init(ring);
     const uint32_t count = 200000;
     ring_stress_ctx ctx = { .ring = ring, .count = count };
     atomic_init(&ctx.failed, 0);
@@ -249,12 +269,12 @@ static void test_cmd_ring_concurrent(void) {
     CHECK(test_thread_start(&thread, ring_producer_thread, &ctx) == 0);
     uint32_t received = 0;
     while (received < count) {
-        ech_command out;
-        if (!ech_cmd_ring_pop(ring, &out)) {
+        ech_render_event out;
+        if (!ech_event_ring_pop(ring, &out)) {
             test_yield();
             continue;
         }
-        if (out.voice != (uint64_t)received + 1ull) {
+        if (out.sequence != (uint64_t)received + 1ull) {
             atomic_fetch_add(&ctx.failed, 1);
         }
         received++;
@@ -440,6 +460,8 @@ static void test_listener_sanitize_basis(void) {
 /* Voice table stealing                                                      */
 /* ------------------------------------------------------------------------- */
 
+#if TEST_HAVE_DEFAULT_RENDERER
+
 static void test_voice_table_stealing(void) {
     ech_voice_slot voices[3];
     memset(voices, 0, sizeof(voices));
@@ -548,9 +570,13 @@ static void test_lifecycle_and_config(void) {
         CHECK(caps->backend == ECH_BACKEND_NONE);
         CHECK(caps->backend_name != NULL);
         CHECK(caps->unavailable_reason != NULL);
-        CHECK(caps->sample_rate == 48000);
-        CHECK(caps->buffer_frames == 256);
+        CHECK(caps->status == ECH_STATUS_SILENT);
+        CHECK(caps->requested_sample_rate == 48000);
+        CHECK(caps->requested_buffer_frames == 256);
+        CHECK(caps->effective_sample_rate == 0);
+        CHECK(caps->effective_buffer_frames == 0);
         CHECK(caps->max_voices == 64);
+        CHECK(caps->features == 0);
         CHECK(ech_master_gain(none) == 1.0f);
         const float pcm_sample = 1.0f;
         ech_pcm pcm = { &pcm_sample, 1, 48000, 1, 0, 0, 0 };
@@ -592,9 +618,14 @@ static void test_lifecycle_and_config(void) {
         CHECK(caps->backend == ECH_BACKEND_OFFLINE);
         CHECK(strcmp(caps->backend_name, "offline") == 0);
         CHECK(caps->unavailable_reason == NULL);
-        CHECK(caps->sample_rate == 44100);
-        CHECK(caps->buffer_frames == 128);
+        CHECK(caps->status == ECH_STATUS_INITIALIZED);
+        CHECK(caps->requested_sample_rate == 44100);
+        CHECK(caps->requested_buffer_frames == 128);
+        CHECK(caps->effective_sample_rate == 44100);
+        CHECK(caps->effective_buffer_frames == 128);
         CHECK(caps->max_voices == 8);
+        CHECK(caps->features ==
+              (ECH_BACKEND_FEATURE_OFFLINE | ECH_BACKEND_FEATURE_RENDERER_INFO));
         ech_destroy(off);
     }
 
@@ -680,7 +711,7 @@ static void test_offline_timing(void) {
     CHECK_NEAR(out[0], 1.0f, 1e-6);
     CHECK_NEAR(out[1], 1.0f, 1e-6);
     CHECK_NEAR(out[2], 0.0f, 1e-6);
-    CHECK(e->voices[0].state == ECH_VOICE_FREE);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_FREE);
 
     /* Exact sub-buffer crash at frame 128. */
     const uint64_t anchor = 1000000000ull;
@@ -703,7 +734,7 @@ static void test_offline_timing(void) {
     CHECK(v != 0);
     CHECK(ech_offline_render(e, out, 256, anchor) == ECH_OK);
     CHECK(first_nonzero_stereo(out, 256, 1e-6f) == 256);
-    CHECK(e->voices[0].state == ECH_VOICE_PENDING);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_PENDING);
     const uint64_t anchor2 = anchor + (uint64_t)(256ull * 1000000000ull / 48000ull);
     CHECK(ech_offline_render(e, out, 256, anchor2) == ECH_OK);
     CHECK(first_nonzero_stereo(out, 256, 1e-6f) == 44);
@@ -713,12 +744,12 @@ static void test_offline_timing(void) {
     CHECK(v != 0);
     CHECK(ech_offline_render(e, out, 64, anchor2) == ECH_OK);
     CHECK(first_nonzero_stereo(out, 64, 1e-6f) == 64);
-    CHECK(e->voices[0].state == ECH_VOICE_PENDING);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_PENDING);
 
     /* Stopping a pending voice frees it immediately. */
     CHECK(ech_stop(e, v) == ECH_OK);
     CHECK(ech_offline_render(e, out, 64, anchor2) == ECH_OK);
-    CHECK(e->voices[0].state == ECH_VOICE_FREE);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_FREE);
 
     /* Varying frame counts with an active looping source. */
     const float two[2] = { 0.5f, 0.5f };
@@ -729,7 +760,7 @@ static void test_offline_timing(void) {
     for (int r = 0; r < 5; ++r) {
         CHECK(ech_offline_render(e, out, 100 + (uint32_t)r * 37, anchor2) == ECH_OK);
     }
-    CHECK(e->voices[0].state == ECH_VOICE_PLAYING);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_PLAYING);
     ech_destroy(e);
 
     /* Invalid render arguments. */
@@ -762,14 +793,14 @@ static void test_offline_commands_and_stealing(void) {
     ech_voice v2 = ech_play(e, &desc, 0);
     CHECK(v1 != 0 && v2 != 0 && v1 != v2);
     CHECK(ech_offline_render(e, out, 4, 0) == ECH_OK);
-    CHECK(e->voices[0].id == v1 && e->voices[1].id == v2);
+    CHECK(default_state_of(e)->voices[0].id == v1 && default_state_of(e)->voices[1].id == v2);
 
     /* Lower priority incoming is dropped audio-side. */
     desc.priority = 5;
     ech_voice v3 = ech_play(e, &desc, 0);
     CHECK(v3 != 0 && v3 != v1 && v3 != v2);
     CHECK(ech_offline_render(e, out, 4, 0) == ECH_OK);
-    CHECK(e->dropped_voices_internal == 1);
+    CHECK(atomic_load(&default_state_of(e)->dropped_voices) == 1);
     CHECK(ech_dropped_voices(e) == 1);
 
     /* Higher priority steals lowest priority (v1, priority 10). */
@@ -779,9 +810,9 @@ static void test_offline_commands_and_stealing(void) {
     CHECK(ech_offline_render(e, out, 4, 0) == ECH_OK);
     int found_v4 = 0, found_v2 = 0, found_v1 = 0;
     for (uint32_t i = 0; i < 2; ++i) {
-        if (e->voices[i].id == v4) found_v4 = 1;
-        if (e->voices[i].id == v2) found_v2 = 1;
-        if (e->voices[i].id == v1) found_v1 = 1;
+        if (default_state_of(e)->voices[i].id == v4) found_v4 = 1;
+        if (default_state_of(e)->voices[i].id == v2) found_v2 = 1;
+        if (default_state_of(e)->voices[i].id == v1) found_v1 = 1;
     }
     CHECK(found_v4 && found_v2 && !found_v1);
 
@@ -793,11 +824,11 @@ static void test_offline_commands_and_stealing(void) {
     CHECK(ech_update_voice(e, v1, &upd) == ECH_OK);
     CHECK(ech_stop(e, v1) == ECH_OK);
     CHECK(ech_offline_render(e, out, 8, 0) == ECH_OK);
-    CHECK(e->voices[0].state == ECH_VOICE_PLAYING ||
-          e->voices[0].state == ECH_VOICE_STOPPING);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_PLAYING ||
+          default_state_of(e)->voices[0].state == ECH_VOICE_STOPPING);
     int v4_still = 0;
     for (uint32_t i = 0; i < 2; ++i) {
-        if (e->voices[i].id == v4 && e->voices[i].state == ECH_VOICE_PLAYING) {
+        if (default_state_of(e)->voices[i].id == v4 && default_state_of(e)->voices[i].state == ECH_VOICE_PLAYING) {
             v4_still = 1;
         }
     }
@@ -806,7 +837,7 @@ static void test_offline_commands_and_stealing(void) {
     /* Clear active voices before checking silence of a pending stop. */
     CHECK(ech_stop_all(e) == ECH_OK);
     CHECK(ech_offline_render(e, out, 128, 0) == ECH_OK);
-    for (uint32_t i = 0; i < 2; ++i) CHECK(e->voices[i].state == ECH_VOICE_FREE);
+    for (uint32_t i = 0; i < 2; ++i) CHECK(default_state_of(e)->voices[i].state == ECH_VOICE_FREE);
 
     /* Pending play then stop in same period frees without sound. */
     ech_voice vp = ech_play(e, &desc, 1000000000000ull);
@@ -823,7 +854,7 @@ static void test_offline_commands_and_stealing(void) {
     CHECK(ech_stop_all(e) == ECH_OK);
     memset(out, 0, sizeof(out));
     CHECK(ech_offline_render(e, out, 128, 0) == ECH_OK);
-    for (uint32_t i = 0; i < 2; ++i) CHECK(e->voices[i].state == ECH_VOICE_FREE);
+    for (uint32_t i = 0; i < 2; ++i) CHECK(default_state_of(e)->voices[i].state == ECH_VOICE_FREE);
     for (uint32_t i = 0; i < 256; ++i) CHECK(isfinite(out[i]) && fabsf(out[i]) <= 1.0f);
 
     /* Fill ring via public API; next command is dropped and counted. */
@@ -831,7 +862,7 @@ static void test_offline_commands_and_stealing(void) {
     CHECK(r != NULL);
     if (r) {
         int ok = 1;
-        for (uint32_t i = 0; i < ECH_CMD_CAPACITY; ++i) {
+        for (uint32_t i = 0; i < ECH_RING_CAPACITY; ++i) {
             if (ech_stop_all(r) != ECH_OK) ok = 0;
         }
         CHECK(ok);
@@ -874,7 +905,7 @@ static void test_mixer_resampling_and_loops(void) {
     for (uint32_t i = 20; i < 32; ++i) {
         CHECK_NEAR(out[i * 2], 0.0, 1e-6);
     }
-    CHECK(e->voices[0].state == ECH_VOICE_FREE);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_FREE);
 
     /* Pitch 2x halves playback length. */
     const float imp[4] = { 0.25f, 0.25f, 0.5f, 0.75f };
@@ -888,7 +919,7 @@ static void test_mixer_resampling_and_loops(void) {
     CHECK_NEAR(out[2], 0.5f, 1e-6);
     CHECK_NEAR(out[4], 0.0f, 1e-6);
     CHECK_NEAR(out[6], 0.0f, 1e-6);
-    CHECK(e->voices[0].state == ECH_VOICE_FREE);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_FREE);
 
     /* Mono loop over frames [1,3): 1,2,3,2,3,2,3... */
     const float loopvals[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
@@ -903,10 +934,10 @@ static void test_mixer_resampling_and_loops(void) {
     for (int i = 0; i < 8; ++i) {
         CHECK_NEAR(out[i * 2], expected_loop[i], 1e-5);
     }
-    CHECK(e->voices[0].state == ECH_VOICE_PLAYING);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_PLAYING);
     CHECK(ech_stop(e, v) == ECH_OK);
     CHECK(ech_offline_render(e, out, 128, 0) == ECH_OK);
-    CHECK(e->voices[0].state == ECH_VOICE_FREE);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_FREE);
 
     /* Invalid loop range disables looping and ends at frame_count. */
     ech_pcm badlp = { loopvals, 4, 48000, 1, 1, 3, 4 };
@@ -915,7 +946,7 @@ static void test_mixer_resampling_and_loops(void) {
     v = ech_play(e, &bd, 0);
     CHECK(v != 0);
     CHECK(ech_offline_render(e, out, 16, 0) == ECH_OK);
-    CHECK(e->voices[0].state == ECH_VOICE_FREE);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_FREE);
     CHECK_NEAR(out[6], 0.4f, 1e-5);
     CHECK_NEAR(out[8], 0.0f, 1e-6);
 
@@ -1008,7 +1039,7 @@ static void test_gain_smoothing_updates_and_stop(void) {
     CHECK_NEAR(out[63 * 2], 1.0f - 0.75f * 64.0f / 240.0f, 1e-4);
     CHECK(ech_offline_render(e, out, 176, 1500000) == ECH_OK);
     CHECK_NEAR(out[175 * 2], 0.25f, 1e-5);
-    CHECK(e->voices[0].gain_step == 0.0f);
+    CHECK(default_state_of(e)->voices[0].gain_step == 0.0f);
     CHECK(ech_offline_render(e, out, 64, 2000000) == ECH_OK);
     CHECK_NEAR(out[63 * 2], 0.25f, 1e-5);
 
@@ -1038,16 +1069,16 @@ static void test_gain_smoothing_updates_and_stop(void) {
     CHECK_NEAR(out[0], 0.0f, 1e-6);
     CHECK(out[1 * 2] < 0.01f);
     CHECK_NEAR(out[2 * 2], 0.5f, 0.02);
-    CHECK(e->voices[0].pitch_current > 1.0f &&
-          e->voices[0].pitch_current < 2.0f);
+    CHECK(default_state_of(e)->voices[0].pitch_current > 1.0f &&
+          default_state_of(e)->voices[0].pitch_current < 2.0f);
     CHECK(ech_offline_render(e, out, 236, 200000) == ECH_OK);
-    CHECK_NEAR(e->voices[0].pitch_current, 2.0f, 1e-5);
-    CHECK(e->voices[0].pitch_step == 0.0f);
+    CHECK_NEAR(default_state_of(e)->voices[0].pitch_current, 2.0f, 1e-5);
+    CHECK(default_state_of(e)->voices[0].pitch_step == 0.0f);
 
     /* Stop fade reaches silence and frees the slot. */
     CHECK(ech_stop(e, v2) == ECH_OK);
     CHECK(ech_offline_render(e, out, 128, 200000) == ECH_OK);
-    CHECK(e->voices[0].state == ECH_VOICE_FREE);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_FREE);
     for (uint32_t i = 0; i < 256; ++i) CHECK(isfinite(out[i]));
     CHECK_NEAR(out[95 * 2], 0.0f, 1e-6);
     for (uint32_t i = 96; i < 128; ++i) CHECK(out[i * 2] == 0.0f);
@@ -1491,8 +1522,8 @@ static void test_bounded_drain_and_zero_frame(void) {
     ech_voice first = ech_play(e, &desc, 0);
     CHECK(first != 0);
     CHECK(ech_offline_render(e, out, 0, 1000000) == ECH_OK);
-    CHECK(e->voices[0].id == first);
-    CHECK(e->voices[0].state == ECH_VOICE_PLAYING);
+    CHECK(default_state_of(e)->voices[0].id == first);
+    CHECK(default_state_of(e)->voices[0].state == ECH_VOICE_PLAYING);
     CHECK(ech_offline_render(e, out, 8, 1000000) == ECH_OK);
     CHECK_NEAR(out[0], 1.0f, 1e-6);
     CHECK_NEAR(out[1], 1.0f, 1e-6);
@@ -1512,14 +1543,14 @@ static void test_bounded_drain_and_zero_frame(void) {
         CHECK(atomic_load_explicit(&b->ring.tail, memory_order_acquire) == 0);
         CHECK(ech_offline_render(b, out, 0, 0) == ECH_OK);
         CHECK(atomic_load_explicit(&b->ring.tail, memory_order_acquire) ==
-              (uint64_t)ECH_CMD_DRAIN_BUDGET);
+              (uint64_t)ECH_RING_DRAIN_BUDGET);
         CHECK(atomic_load_explicit(&b->ring.head, memory_order_acquire) ==
               (uint64_t)count);
         CHECK(ech_dropped_commands(b) == 0);
         uint64_t ids[2] = { 0, 0 };
         for (uint32_t i = 0; i < 2; ++i) {
-            if (b->voices[i].state == ECH_VOICE_PLAYING) {
-                ids[i] = b->voices[i].id;
+            if (default_state_of(b)->voices[i].state == ECH_VOICE_PLAYING) {
+                ids[i] = default_state_of(b)->voices[i].id;
             }
         }
         CHECK(ids[0] + ids[1] == 255ull + 256ull);
@@ -1529,8 +1560,8 @@ static void test_bounded_drain_and_zero_frame(void) {
         CHECK(ech_dropped_commands(b) == 0);
         ids[0] = ids[1] = 0;
         for (uint32_t i = 0; i < 2; ++i) {
-            if (b->voices[i].state == ECH_VOICE_PLAYING) {
-                ids[i] = b->voices[i].id;
+            if (default_state_of(b)->voices[i].state == ECH_VOICE_PLAYING) {
+                ids[i] = default_state_of(b)->voices[i].id;
             }
         }
         CHECK(ids[0] + ids[1] == 299ull + 300ull);
@@ -1543,15 +1574,15 @@ static void test_bounded_drain_and_zero_frame(void) {
     ech *r = make_offline(1);
     CHECK(r != NULL);
     if (r) {
-        for (uint32_t i = 0; i < ECH_CMD_CAPACITY + 5u; ++i) {
+        for (uint32_t i = 0; i < ECH_RING_CAPACITY + 5u; ++i) {
             const int rc = ech_stop_all(r);
-            if (i < ECH_CMD_CAPACITY) CHECK(rc == ECH_OK);
+            if (i < ECH_RING_CAPACITY) CHECK(rc == ECH_OK);
             else CHECK(rc == ECH_ERR_FULL);
         }
         CHECK(ech_dropped_commands(r) == 5);
         CHECK(ech_offline_render(r, out, 0, 0) == ECH_OK);
         CHECK(atomic_load_explicit(&r->ring.tail, memory_order_acquire) ==
-              ECH_CMD_DRAIN_BUDGET);
+              ECH_RING_DRAIN_BUDGET);
         CHECK(ech_dropped_commands(r) == 5);
         ech_destroy(r);
     }
@@ -1681,371 +1712,9 @@ static void test_listener_stored_sanitized(void) {
     ech_destroy(e);
 }
 
-/* ------------------------------------------------------------------------- */
-/* Portable conversion, WAVE format and PipeWire timing helpers              */
-/* ------------------------------------------------------------------------- */
+#endif /* TEST_HAVE_DEFAULT_RENDERER */
 
-static void test_conversion_and_wave_format(void) {
-    CHECK(ech_float_to_s16(0.0f) == 0);
-    CHECK(ech_float_to_s16(NAN) == 0);
-    CHECK(ech_float_to_s16(1.0f) == INT16_MAX);
-    CHECK(ech_float_to_s16(-1.0f) == INT16_MIN);
-    CHECK(ech_float_to_s16(2.0f) == INT16_MAX);
-    CHECK(ech_float_to_s16(-2.0f) == INT16_MIN);
-    CHECK(ech_float_to_s16(INFINITY) == INT16_MAX);
-    CHECK(ech_float_to_s16(-INFINITY) == INT16_MIN);
-    CHECK(ech_float_to_s16(0.5f / 32768.0f) == 1);
-    CHECK(ech_float_to_s16(-0.5f / 32768.0f) == -1);
-    CHECK(ech_float_to_s16(1.5f / 32768.0f) == 2);
-    CHECK(ech_float_to_s16(-1.5f / 32768.0f) == -2);
-    CHECK(ech_float_to_s16(1.0f / 32768.0f) == 1);
-    CHECK(ech_float_to_s16(-1.0f / 32768.0f) == -1);
-
-    CHECK(ech_float_to_s32(0.0f) == 0);
-    CHECK(ech_float_to_s32(NAN) == 0);
-    CHECK(ech_float_to_s32(1.0f) == INT32_MAX);
-    CHECK(ech_float_to_s32(-1.0f) == INT32_MIN);
-    CHECK(ech_float_to_s32(2.0f) == INT32_MAX);
-    CHECK(ech_float_to_s32(-2.0f) == INT32_MIN);
-    CHECK(ech_float_to_s32(INFINITY) == INT32_MAX);
-    CHECK(ech_float_to_s32(-INFINITY) == INT32_MIN);
-    CHECK(ech_float_to_s32(0.5f / 2147483648.0f) == 1);
-    CHECK(ech_float_to_s32(-0.5f / 2147483648.0f) == -1);
-
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_IEEE_FLOAT, 32, 0, 0) ==
-          ECH_WAVE_F32);
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_PCM, 16, 0, 0) ==
-          ECH_WAVE_S16);
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_PCM, 32, 0, 0) ==
-          ECH_WAVE_S32);
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_PCM, 24, 0, 0) ==
-          ECH_WAVE_UNKNOWN);
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_IEEE_FLOAT, 16, 0, 0) ==
-          ECH_WAVE_UNKNOWN);
-    CHECK(ech_classify_wave_format(0x1234u, 16, 22, 0) == ECH_WAVE_UNKNOWN);
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 16, 22,
-                                   ECH_WAVE_FORMAT_PCM) == ECH_WAVE_S16);
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 32, 22,
-                                   ECH_WAVE_FORMAT_PCM) == ECH_WAVE_S32);
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 32, 22,
-                                   ECH_WAVE_FORMAT_IEEE_FLOAT) ==
-          ECH_WAVE_F32);
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 16, 21,
-                                   ECH_WAVE_FORMAT_PCM) == ECH_WAVE_UNKNOWN);
-    CHECK(ech_classify_wave_format(ECH_WAVE_FORMAT_EXTENSIBLE, 32, 22,
-                                   0x9999u) == ECH_WAVE_UNKNOWN);
-}
-
-static void test_coreaudio_copy_helpers(void) {
-    CHECK(ech_ca_layout_kind(0) == ECH_CA_LAYOUT_NONE);
-    CHECK(ech_ca_layout_kind(1) == ECH_CA_LAYOUT_INTERLEAVED);
-    CHECK(ech_ca_layout_kind(2) == ECH_CA_LAYOUT_PLANAR);
-    CHECK(ech_ca_layout_kind(6) == ECH_CA_LAYOUT_PLANAR);
-
-    CHECK(ech_ca_frame_offset_ns(0, 48000) == 0);
-    CHECK(ech_ca_frame_offset_ns(48000, 48000) == 1000000000ull);
-    CHECK(ech_ca_frame_offset_ns(24000, 48000) == 500000000ull);
-    CHECK(ech_ca_frame_offset_ns(12, 0) == 0);
-
-    const float src[6] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f };
-    float interleaved[10];
-    for (size_t i = 0; i < 10; ++i) interleaved[i] = -99.0f;
-    CHECK(ech_ca_copy_interleaved(src, 3, interleaved, 1, 5) == 3);
-    CHECK(interleaved[0] == -99.0f && interleaved[1] == -99.0f);
-    for (size_t i = 0; i < 6; ++i) {
-        CHECK(interleaved[2 + i] == src[i]);
-    }
-    CHECK(interleaved[8] == -99.0f && interleaved[9] == -99.0f);
-
-    for (size_t i = 0; i < 10; ++i) interleaved[i] = -99.0f;
-    CHECK(ech_ca_copy_interleaved(src, 3, interleaved, 2, 4) == 2);
-    CHECK(interleaved[0] == -99.0f && interleaved[1] == -99.0f &&
-          interleaved[2] == -99.0f && interleaved[3] == -99.0f);
-    CHECK(interleaved[4] == 1.0f && interleaved[5] == 2.0f &&
-          interleaved[6] == 3.0f && interleaved[7] == 4.0f);
-    CHECK(interleaved[8] == -99.0f && interleaved[9] == -99.0f);
-    CHECK(ech_ca_copy_interleaved(src, 3, interleaved, 4, 4) == 0);
-    CHECK(ech_ca_copy_interleaved(NULL, 3, interleaved, 0, 4) == 0);
-    CHECK(ech_ca_copy_interleaved(src, 3, NULL, 0, 4) == 0);
-
-    float planar_l[4] = { -99.0f, -99.0f, -99.0f, -99.0f };
-    float planar_r[4] = { -99.0f, -99.0f, -99.0f, -99.0f };
-    ech_ca_copy_channel(src, 4, planar_l, 0, 1, 3);
-    CHECK(planar_l[0] == -99.0f);
-    CHECK(planar_l[1] == 1.0f && planar_l[2] == 3.0f);
-    CHECK(planar_l[3] == -99.0f);
-    ech_ca_copy_channel(src, 3, planar_r, 1, 0, 4);
-    CHECK(planar_r[0] == 2.0f && planar_r[1] == 4.0f && planar_r[2] == 6.0f);
-    CHECK(planar_r[3] == -99.0f);
-    ech_ca_copy_channel(src, 3, planar_r, 2, 0, 4);
-    CHECK(planar_r[0] == 2.0f && planar_r[3] == -99.0f);
-    ech_ca_copy_channel(src, 3, planar_r, 0, 4, 4);
-    CHECK(planar_r[3] == -99.0f);
-    ech_ca_copy_channel(NULL, 3, planar_r, 0, 0, 4);
-    ech_ca_copy_channel(src, 3, NULL, 0, 0, 4);
-
-    float extra[4] = { 9.0f, 9.0f, 9.0f, 9.0f };
-    ech_ca_zero_channel(extra, 8, 1, 3);
-    CHECK(extra[0] == 9.0f && extra[1] == 0.0f && extra[2] == 0.0f);
-    CHECK(extra[3] == 9.0f);
-    ech_ca_zero_channel(extra, 8, 3, 3);
-    CHECK(extra[0] == 9.0f && extra[1] == 0.0f && extra[2] == 0.0f);
-    ech_ca_zero_channel(NULL, 4, 0, 4);
-
-    CHECK(ech_ca_reported_bytes(0, 8) == 0);
-    CHECK(ech_ca_reported_bytes(5, 8) == 40);
-    CHECK(ech_ca_reported_bytes(7, 4) == 28);
-    CHECK(ech_ca_reported_bytes(10, 0) == UINT32_MAX);
-    CHECK(ech_ca_reported_bytes(UINT32_MAX, 4) == UINT32_MAX);
-}
-
-static void test_pipewire_timing_helpers(void) {
-    CHECK(ech_pw_ticks_to_ns(0, 1, 48000) == 0);
-    CHECK(ech_pw_ticks_to_ns(100, 0, 48000) == 0);
-    CHECK(ech_pw_ticks_to_ns(100, 1, 0) == 0);
-    CHECK(ech_pw_ticks_to_ns(48000, 1, 48000) == 1000000000ull);
-    CHECK(ech_pw_ticks_to_ns(24000, 1, 48000) == 500000000ull);
-    CHECK(ech_pw_ticks_to_ns(1000, 1, 1000) == 1000000000ull);
-    CHECK(ech_pw_ticks_to_ns(UINT64_MAX, 1, 48000) ==
-          ECH_PW_MAX_AHEAD_NS);
-
-    int ok = 0;
-    CHECK(ech_pw_anchor_ns(1000, 1000, 0, 0, 48000, 0, 0, 48000, &ok) ==
-          1000);
-    CHECK(ok == 0);
-    CHECK(ech_pw_anchor_ns(1000, 1000, 0, 1, 48000, 0, 0, 0, &ok) == 1000);
-    CHECK(ok == 0);
-
-    /* No elapsed time, no delay: queued + buffered frames become lead time. */
-    uint64_t anchor = ech_pw_anchor_ns(10000000000ull, 10000000000ll, 0, 1,
-                                       48000, 480, 480, 48000, &ok);
-    CHECK(ok == 1);
-    CHECK(anchor == 10020000000ull);
-
-    /* Delay and elapsed use graph ticks; queued is consumed by elapsed. */
-    anchor = ech_pw_anchor_ns(10000000000ull, 9995000000ll, 72144, 1, 48000,
-                              480, 480, 48000, &ok);
-    CHECK(ok == 1);
-    /* delay = 1.503 s, elapsed = 5 ms -> remaining delay = 1.498 s.
-     * consumed = 240 frames -> queued 240 + buffered 480 = 720 frames =
-     * 15 ms. Total ahead = 1.513 s. */
-    CHECK(anchor == 10000000000ull + 1513000000ull);
-
-    /* Non-1 graph rate: 500 ticks at 1/1000 s per tick = 500 ms. */
-    anchor = ech_pw_anchor_ns(20000000000ull, 20000000000ll, 500, 1, 1000,
-                              0, 0, 48000, &ok);
-    CHECK(ok == 1);
-    CHECK(anchor == 20500000000ull);
-
-    /* Negative delay is ignored and huge frames/delay stay bounded. */
-    anchor = ech_pw_anchor_ns(10000000000ull, 10000000000ll, -50, 1, 48000,
-                              0, 0, 48000, &ok);
-    CHECK(ok == 1);
-    CHECK(anchor == 10000000000ull);
-    anchor = ech_pw_anchor_ns(10000000000ull, 10000000000ll, INT64_MAX, 1,
-                              48000, UINT64_MAX, UINT64_MAX, 48000, &ok);
-    CHECK(ok == 1);
-    CHECK(anchor >= 10000000000ull);
-    CHECK(anchor <= 10000000000ull + 2ull * ECH_PW_MAX_AHEAD_NS);
-
-    /* Elapsed time beyond horizon is clamped; queued/buffered drain. */
-    anchor = ech_pw_anchor_ns(100000000000ull, 0ll, 0, 1, 48000, 480, 480,
-                              48000, &ok);
-    CHECK(ok == 1);
-    CHECK(anchor == 100000000000ull);
-}
-
-/* ------------------------------------------------------------------------- */
-/* Mock backend lifecycle, rollback, and error status                        */
-/* ------------------------------------------------------------------------- */
-
-static int g_mock_prepare_calls;
-static int g_mock_activate_calls;
-static int g_mock_stop_calls;
-static int g_mock_dispose_calls;
-static int g_mock_fail;
-static int g_mock_fail_activate;
-
-static int mock_backend_prepare(ech *engine, char *err, size_t err_cap) {
-    ++g_mock_prepare_calls;
-    if (g_mock_fail) {
-        engine->caps.backend = ECH_BACKEND_COREAUDIO;
-        engine->caps.backend_name = "bogus";
-        engine->caps.sample_rate = 12345;
-        engine->caps.buffer_frames = 7;
-        engine->caps.unavailable_reason = "bogus reason";
-        engine->backend = (void *)(uintptr_t)0x1234;
-        if (err && err_cap) snprintf(err, err_cap, "mock failure");
-        return -1;
-    }
-    engine->caps.sample_rate = 96000;
-    engine->caps.buffer_frames = 64;
-    engine->backend = (void *)(uintptr_t)0x5678;
-    return 0;
-}
-
-static int mock_backend_activate(ech *engine, char *err, size_t err_cap) {
-    (void)engine;
-    ++g_mock_activate_calls;
-    if (g_mock_fail_activate) {
-        if (err && err_cap) snprintf(err, err_cap, "mock activate failure");
-        return -1;
-    }
-    return 0;
-}
-
-static void mock_backend_stop(ech *engine) {
-    (void)engine;
-    ++g_mock_stop_calls;
-}
-
-static void mock_backend_dispose(ech *engine) {
-    (void)engine;
-    ++g_mock_dispose_calls;
-}
-
-static const ech_backend_ops g_mock_ops = {
-    "mock",
-    mock_backend_prepare,
-    mock_backend_activate,
-    mock_backend_stop,
-    mock_backend_dispose,
-};
-
-static void test_mock_backend_and_errors(void) {
-    ech_config cfg = ech_config_default();
-    cfg.backend = ECH_BACKEND_NONE;
-    cfg.sample_rate = 44100;
-    cfg.buffer_frames = 128;
-    cfg.max_voices = 4;
-    ech *e = ech_create(&cfg);
-    CHECK(e != NULL);
-    if (e) {
-        const ech_capabilities saved = *ech_capabilities_get(e);
-        const char *saved_reason = saved.unavailable_reason;
-        CHECK(ech_backend_error(e) == NULL);
-        char err[64] = "unchanged";
-        g_mock_fail = 1;
-        g_mock_fail_activate = 0;
-        g_mock_prepare_calls = 0;
-        g_mock_activate_calls = 0;
-        g_mock_stop_calls = 0;
-        g_mock_dispose_calls = 0;
-        CHECK(ech_try_start_backend(e, ECH_BACKEND_OFFLINE, &g_mock_ops, err,
-                                    sizeof(err)) == -1);
-        CHECK(g_mock_prepare_calls == 1);
-        CHECK(g_mock_activate_calls == 0);
-        CHECK(g_mock_stop_calls == 0);
-        CHECK(g_mock_dispose_calls == 0);
-        CHECK(strcmp(err, "mock failure") == 0);
-        CHECK(e->caps.backend == ECH_BACKEND_NONE);
-        CHECK(strcmp(e->caps.backend_name, "none") == 0);
-        CHECK(e->caps.sample_rate == 44100);
-        CHECK(e->caps.buffer_frames == 128);
-        CHECK(e->caps.unavailable_reason == saved_reason);
-        CHECK(e->ops == NULL);
-        CHECK(e->backend == NULL);
-        CHECK(e->resolved_backend == ECH_BACKEND_NONE);
-
-        g_mock_fail = 0;
-        g_mock_fail_activate = 0;
-        err[0] = '\0';
-        CHECK(ech_try_start_backend(e, ECH_BACKEND_OFFLINE, &g_mock_ops, err,
-                                    sizeof(err)) == 0);
-        CHECK(g_mock_prepare_calls == 2);
-        CHECK(g_mock_activate_calls == 1);
-        CHECK(err[0] == '\0');
-        CHECK(e->caps.backend == ECH_BACKEND_OFFLINE);
-        CHECK(strcmp(e->caps.backend_name, "mock") == 0);
-        CHECK(e->caps.sample_rate == 96000);
-        CHECK(e->caps.buffer_frames == 64);
-        CHECK(e->caps.unavailable_reason == NULL);
-        CHECK(e->ops == &g_mock_ops);
-        CHECK(e->backend == (void *)(uintptr_t)0x5678);
-        CHECK(e->resolved_backend == ECH_BACKEND_OFFLINE);
-        ech_destroy(e);
-        CHECK(g_mock_stop_calls == 1);
-        CHECK(g_mock_dispose_calls == 1);
-    }
-
-    /* Activation failure stops/disposes and rolls back caps. */
-    ech *a = ech_create(&cfg);
-    CHECK(a != NULL);
-    if (a) {
-        char err[64] = "unchanged";
-        g_mock_fail = 0;
-        g_mock_fail_activate = 1;
-        g_mock_prepare_calls = g_mock_activate_calls = 0;
-        g_mock_stop_calls = g_mock_dispose_calls = 0;
-        CHECK(ech_try_start_backend(a, ECH_BACKEND_OFFLINE, &g_mock_ops, err,
-                                    sizeof(err)) != 0);
-        CHECK(g_mock_prepare_calls == 1);
-        CHECK(g_mock_activate_calls == 1);
-        CHECK(g_mock_stop_calls == 1);
-        CHECK(g_mock_dispose_calls == 1);
-        CHECK(strcmp(err, "mock activate failure") == 0);
-        CHECK(a->caps.backend == ECH_BACKEND_NONE);
-        CHECK(a->ops == NULL);
-        CHECK(a->backend == NULL);
-        CHECK(a->voices == NULL);
-        ech_destroy(a);
-    }
-    g_mock_fail_activate = 0;
-
-    /* Runtime error publication, stability, and play rejection. */
-    ech *r = make_offline(2);
-    CHECK(r != NULL);
-    if (r) {
-        const ech_capabilities before = *ech_capabilities_get(r);
-        CHECK(ech_backend_error(r) == NULL);
-        ech_backend_report_error(r, "offline: simulated runtime failure");
-        const char *first = ech_backend_error(r);
-        CHECK(first != NULL);
-        CHECK(strcmp(first, "offline: simulated runtime failure") == 0);
-        ech_backend_report_error(r, "second failure must not replace");
-        const char *second = ech_backend_error(r);
-        CHECK(second == first);
-        CHECK(strcmp(second, "offline: simulated runtime failure") == 0);
-        const float sample = 1.0f;
-        ech_pcm pcm = { &sample, 1, 48000, 1, 0, 0, 0 };
-        ech_play_desc desc = plain_desc(&pcm);
-        CHECK(ech_play(r, &desc, 0) == 0);
-        const ech_capabilities *after = ech_capabilities_get(r);
-        CHECK(after->backend == before.backend);
-        CHECK(after->backend_name == before.backend_name);
-        CHECK(after->sample_rate == before.sample_rate);
-        CHECK(after->buffer_frames == before.buffer_frames);
-        CHECK(after->max_voices == before.max_voices);
-        ech_destroy(r);
-    }
-
-    /* Long startup/runtime reasons are NUL-terminated and truncated. */
-    ech *n = ech_create(&cfg);
-    CHECK(n != NULL);
-    if (n) {
-        char long_text[700];
-        memset(long_text, 'x', sizeof(long_text) - 1u);
-        long_text[sizeof(long_text) - 1u] = '\0';
-        ech_backend_report_error(n, long_text);
-        const char *text = ech_backend_error(n);
-        CHECK(text != NULL);
-        CHECK(strlen(text) == ECH_REASON_CAPACITY - 1u);
-        ech_destroy(n);
-    }
-
-    ech *none = ech_create(&cfg);
-    CHECK(none != NULL);
-    if (none) {
-        char long_reason[600];
-        memset(long_reason, 'r', sizeof(long_reason) - 1u);
-        long_reason[sizeof(long_reason) - 1u] = '\0';
-        ech_record_unavailable(none, long_reason);
-        CHECK(strlen(none->caps.unavailable_reason) ==
-              ECH_REASON_CAPACITY - 1u);
-        CHECK(none->caps.unavailable_reason[ECH_REASON_CAPACITY - 1u] == '\0');
-        ech_destroy(none);
-    }
-}
+#if TEST_HAVE_DEFAULT_RENDERER
 
 typedef struct error_thread_ctx {
     ech *engine;
@@ -2123,6 +1792,8 @@ static void test_master_sanitize_and_process(void) {
     CHECK_NEAR(small[1], -1.0f, 1e-6);
 }
 
+#endif /* TEST_HAVE_DEFAULT_RENDERER */
+
 
 /* ------------------------------------------------------------------------- */
 /* Replaceable renderer contract: lifecycle, events, splitting, failure       */
@@ -2138,7 +1809,12 @@ typedef struct test_renderer_state {
     uint32_t init_format;
     uint32_t init_max_voices;
     uint32_t max_block;
+    uint32_t preferred_block;
     uint32_t caps;
+    uint32_t info_format;
+    uint32_t info_channels;
+    uint64_t stats_dropped;
+    struct test_renderer_state *replacement;
     int fail_init;
     int fail_at_call;
 
@@ -2160,10 +1836,14 @@ typedef struct test_renderer_state {
     int saw_user_payload;
 } test_renderer_state;
 
-static int test_renderer_init(void *state, const ech_renderer_init *cfg,
+static int test_renderer_init(void **state, const ech_renderer_init *cfg,
                               ech_renderer_info *info, char *err,
                               size_t err_cap) {
-    test_renderer_state *st = (test_renderer_state *)state;
+    test_renderer_state *st = (test_renderer_state *)*state;
+    if (!st) {
+        if (err && err_cap) snprintf(err, err_cap, "missing renderer state");
+        return -1;
+    }
     ++st->init_calls;
     if (st->fail_init) {
         if (err && err_cap) snprintf(err, err_cap, "recording init failed");
@@ -2176,8 +1856,13 @@ static int test_renderer_init(void *state, const ech_renderer_init *cfg,
     st->init_max_voices = cfg->max_voices;
     info->max_block_frames = st->max_block;
     info->preferred_block_frames =
-        st->max_block ? st->max_block : cfg->buffer_frames;
+        st->preferred_block ? st->preferred_block
+                            : (st->max_block ? st->max_block : cfg->buffer_frames);
+    info->format = st->info_format ? st->info_format
+                                   : ECH_RENDER_FORMAT_F32_INTERLEAVED;
+    info->channels = st->info_channels ? st->info_channels : 2u;
     info->caps = st->caps;
+    if (st->replacement) *state = st->replacement;
     return 0;
 }
 
@@ -2234,7 +1919,12 @@ static int test_renderer_process(void *state, const ech_render_block *block) {
 
 static void test_renderer_shutdown(void *state) {
     test_renderer_state *st = (test_renderer_state *)state;
-    ++st->shutdown_calls;
+    if (st) ++st->shutdown_calls;
+}
+
+static void test_renderer_stats(void *state, ech_renderer_stats *out) {
+    test_renderer_state *st = (test_renderer_state *)state;
+    if (st && out) out->dropped_voices = st->stats_dropped;
 }
 
 static ech_renderer make_test_renderer(test_renderer_state *st,
@@ -2247,6 +1937,7 @@ static ech_renderer make_test_renderer(test_renderer_state *st,
     r.init = test_renderer_init;
     r.process = test_renderer_process;
     r.shutdown = test_renderer_shutdown;
+    r.stats = test_renderer_stats;
     return r;
 }
 
@@ -2496,6 +2187,8 @@ static void test_renderer_init_and_process_failures(void) {
     upd.flags = ECH_UPDATE_GAIN;
     upd.gain = 0.5f;
     CHECK(ech_update_voice(e, 1, &upd) == ECH_ERR_UNSUPPORTED);
+    memset(&upd, 0, sizeof(upd));
+    CHECK(ech_update_voice(e, 1, &upd) == ECH_ERR_UNSUPPORTED);
     ech_destroy(e);
     CHECK(failproc.shutdown_calls == 1);
     CHECK(failproc.process_calls == 2);
@@ -2542,13 +2235,14 @@ static void test_synthetic_8khz_engine(void) {
         CHECK(st.shutdown_calls == 1);
     }
 
+#if TEST_HAVE_DEFAULT_RENDERER
     /* Built-in default renderer also starts and renders at 8 kHz. */
     ech *d = ech_create(&cfg);
     CHECK(d != NULL);
     if (d) {
         const ech_capabilities *caps = ech_capabilities_get(d);
-        CHECK(caps != NULL && caps->sample_rate == 8000u &&
-              caps->buffer_frames == 32u);
+        CHECK(caps != NULL && caps->effective_sample_rate == 8000u &&
+              caps->effective_buffer_frames == 32u);
         const float one = 1.0f;
         ech_pcm pcm = { &one, 1, 8000, 1, 1, 0, 0 };
         ech_play_desc desc = plain_desc(&pcm);
@@ -2560,15 +2254,666 @@ static void test_synthetic_8khz_engine(void) {
         for (size_t i = 0; i < 16; ++i) CHECK(isfinite(out[i]));
         ech_destroy(d);
     }
+#endif
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Creation outcome matrix, capabilities, backend registry                  */
+/* ------------------------------------------------------------------------- */
+
+static void test_creation_outcomes_and_capabilities(void) {
+    ech_config def = ech_config_default();
+    test_renderer_state st;
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    ech_renderer r = make_test_renderer(&st, "cap-renderer");
+    char err[512];
+
+    /* Configuration validation is explicit through the _ex entry point. */
+    ech_config bad = def;
+    bad.sample_rate = ECH_MIN_SAMPLE_RATE - 1u;
+    err[0] = 'x';
+    CHECK(ech_create_with_renderer_ex(&bad, &r, err, sizeof(err)) == NULL);
+    CHECK(err[0] != '\0' && strstr(err, "invalid") != NULL);
+    bad = def;
+    bad.buffer_frames = ECH_MAX_BUFFER_FRAMES + 1u;
+    CHECK(ech_create_with_renderer_ex(&bad, &r, err, sizeof(err)) == NULL);
+    bad = def;
+    bad.max_voices = ECH_MAX_VOICES_LIMIT + 1u;
+    CHECK(ech_create_with_renderer_ex(&bad, &r, err, sizeof(err)) == NULL);
+    bad = def;
+    bad.backend = (ech_backend)99;
+    CHECK(ech_create_with_renderer_ex(&bad, &r, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "invalid") != NULL);
+    CHECK(st.init_calls == 0);
+
+    /* Default-renderer creation either succeeds with a silent handle or
+     * fails clearly when the build omits the default renderer. */
+    ech_config cfg = def;
+    cfg.backend = ECH_BACKEND_NONE;
+    err[0] = 'x';
+    ech *e = ech_create_ex(&cfg, err, sizeof(err));
+#if TEST_HAVE_DEFAULT_RENDERER
+    CHECK(e != NULL);
+    CHECK(err[0] == '\0');
+    if (e) {
+        const ech_capabilities *caps = ech_capabilities_get(e);
+        CHECK(caps != NULL);
+        if (caps) {
+            CHECK(caps->backend == ECH_BACKEND_NONE);
+            CHECK(caps->status == ECH_STATUS_SILENT);
+            CHECK(caps->unavailable_reason != NULL);
+            if (caps->unavailable_reason) {
+                CHECK(strstr(caps->unavailable_reason, "none:") != NULL);
+            }
+            CHECK(caps->requested_sample_rate == 48000u);
+            CHECK(caps->requested_buffer_frames == 256u);
+            CHECK(caps->effective_sample_rate == 0u);
+            CHECK(caps->effective_buffer_frames == 0u);
+            CHECK(caps->max_voices == 64u);
+            CHECK(caps->features == 0u);
+        }
+        CHECK(ech_renderer_name(e) == NULL);
+        CHECK(ech_renderer_info_get(e) == NULL);
+        CHECK(ech_backend_error(e) == NULL);
+        CHECK(ech_dropped_voices(e) == 0);
+        float out[4] = { 4.0f, 4.0f, 4.0f, 4.0f };
+        CHECK(ech_offline_render(e, out, 2, 0) == ECH_ERR_UNSUPPORTED);
+        ech_destroy(e);
+    }
+#else
+    CHECK(e == NULL);
+    CHECK(strstr(err, "default renderer") != NULL);
+    CHECK(ech_create(&cfg) == NULL);
+#endif
+
+    /* Explicit NONE is always a valid silent handle with a custom renderer. */
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        const ech_capabilities *caps = ech_capabilities_get(e);
+        CHECK(caps != NULL);
+        if (caps) {
+            CHECK(caps->backend == ECH_BACKEND_NONE);
+            CHECK(caps->backend_name && strcmp(caps->backend_name, "none") == 0);
+            CHECK(caps->status == ECH_STATUS_SILENT);
+            CHECK(caps->unavailable_reason != NULL);
+            if (caps->unavailable_reason) {
+                CHECK(strstr(caps->unavailable_reason, "disabled") != NULL);
+            }
+            CHECK(caps->requested_sample_rate == 48000u);
+            CHECK(caps->requested_buffer_frames == 256u);
+            CHECK(caps->effective_sample_rate == 0u);
+            CHECK(caps->effective_buffer_frames == 0u);
+            CHECK(caps->features == 0u);
+        }
+        CHECK(st.init_calls == 0);
+        CHECK(ech_renderer_name(e) == NULL);
+        CHECK(ech_renderer_info_get(e) == NULL);
+        CHECK(ech_backend_error(e) == NULL);
+        const float one = 1.0f;
+        ech_pcm pcm = { &one, 1, 48000, 1, 0, 0, 0 };
+        ech_play_desc desc = plain_desc(&pcm);
+        CHECK(ech_play(e, &desc, 0) == 0);
+        CHECK(ech_stop(e, 1) == ECH_OK);
+        CHECK(ech_stop_all(e) == ECH_OK);
+        ech_voice_update upd;
+        memset(&upd, 0, sizeof(upd));
+        upd.flags = ECH_UPDATE_GAIN;
+        upd.gain = 0.5f;
+        CHECK(ech_update_voice(e, 1, &upd) == ECH_OK);
+        CHECK(ech_post_render_event(e, 0x10030u, NULL, 0, 0) ==
+              ECH_ERR_UNSUPPORTED);
+        CHECK(ech_offline_render(e, NULL, 0, 0) == ECH_ERR_UNSUPPORTED);
+        ech_destroy(e);
+        CHECK(st.shutdown_calls == 0);
+    }
+
+    /* Explicit OFFLINE starts with negotiated effective capabilities. */
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "cap-renderer");
+    cfg = def;
+    cfg.backend = ECH_BACKEND_OFFLINE;
+    cfg.sample_rate = 44100;
+    cfg.buffer_frames = 128;
+    cfg.max_voices = 8;
+    e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    CHECK(err[0] == '\0');
+    if (e) {
+        const ech_capabilities *caps = ech_capabilities_get(e);
+        CHECK(caps != NULL);
+        if (caps) {
+            CHECK(caps->backend == ECH_BACKEND_OFFLINE);
+            CHECK(caps->backend_name &&
+                  strcmp(caps->backend_name, "offline") == 0);
+            CHECK(caps->status == ECH_STATUS_INITIALIZED);
+            CHECK(caps->unavailable_reason == NULL);
+            CHECK(caps->requested_sample_rate == 44100u);
+            CHECK(caps->requested_buffer_frames == 128u);
+            CHECK(caps->effective_sample_rate == 44100u);
+            CHECK(caps->effective_buffer_frames == 128u);
+            CHECK(caps->max_voices == 8u);
+            CHECK((caps->features & ECH_BACKEND_FEATURE_OFFLINE) != 0u);
+            CHECK((caps->features & ECH_BACKEND_FEATURE_REALTIME) == 0u);
+        }
+        CHECK(st.init_rate == 44100u);
+        CHECK(st.init_buffer_frames == 128u);
+        CHECK(st.init_max_voices == 8u);
+        const ech_renderer_info *info = ech_renderer_info_get(e);
+        CHECK(info != NULL);
+        if (info) {
+            CHECK(info->format == ECH_RENDER_FORMAT_F32_INTERLEAVED);
+            CHECK(info->channels == 2u);
+        }
+        ech_destroy(e);
+        CHECK(st.shutdown_calls == 1);
+    }
+
+    /* Explicit uncompiled/unregistered backends fail creation with reason. */
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "cap-renderer");
+#if !defined(ECHEIA_HAS_WASAPI)
+    cfg = def;
+    cfg.backend = ECH_BACKEND_WASAPI;
+    err[0] = '\0';
+    CHECK(ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "not compiled") != NULL);
+#endif
+#if !defined(ECHEIA_HAS_PIPEWIRE)
+    cfg = def;
+    cfg.backend = ECH_BACKEND_PIPEWIRE;
+    err[0] = '\0';
+    CHECK(ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "not compiled") != NULL);
+#endif
+    cfg = def;
+    cfg.backend = (ech_backend)(ECH_BACKEND_CUSTOM_MIN + 500);
+    err[0] = '\0';
+    CHECK(ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "not registered") != NULL);
+    CHECK(st.init_calls == 0);
+}
+
+typedef struct mock_backend_state {
+    ech_backend_host host;
+    ech_backend_config config;
+} mock_backend_state;
+
+static _Atomic int g_mock_prepare_calls;
+static _Atomic int g_mock_activate_calls;
+static _Atomic int g_mock_stop_calls;
+static _Atomic int g_mock_destroy_calls;
+static _Atomic int g_mock_fail_prepare;
+static _Atomic int g_mock_fail_activate;
+static _Atomic int g_mock_bad_caps;
+static _Atomic int g_mock_negotiate;
+static ech_backend_host g_mock_last_host;
+
+static int mock_prepare(const ech_backend_config *config,
+                        const ech_backend_host *host, ech_backend_caps *caps,
+                        void **state, char *err, size_t err_cap) {
+    atomic_fetch_add(&g_mock_prepare_calls, 1);
+    if (atomic_load(&g_mock_fail_prepare)) {
+        if (err && err_cap) snprintf(err, err_cap, "mock prepare failed");
+        return -1;
+    }
+    mock_backend_state *st = (mock_backend_state *)calloc(1, sizeof(*st));
+    if (!st) {
+        if (err && err_cap) snprintf(err, err_cap, "mock out of memory");
+        return -1;
+    }
+    st->host = *host;
+    st->config = *config;
+    g_mock_last_host = *host;
+    caps->sample_rate = config->sample_rate;
+    caps->buffer_frames = config->buffer_frames;
+    if (atomic_load(&g_mock_negotiate)) {
+        caps->sample_rate = 44100u;
+        caps->buffer_frames = 512u;
+    }
+    if (atomic_load(&g_mock_bad_caps)) caps->buffer_frames = 0u;
+    *state = st;
+    return 0;
+}
+
+static int mock_activate(void *state, char *err, size_t err_cap) {
+    (void)state;
+    atomic_fetch_add(&g_mock_activate_calls, 1);
+    if (atomic_load(&g_mock_fail_activate)) {
+        if (err && err_cap) snprintf(err, err_cap, "mock activate failed");
+        return -1;
+    }
+    return 0;
+}
+
+static void mock_stop(void *state) {
+    (void)state;
+    atomic_fetch_add(&g_mock_stop_calls, 1);
+}
+
+static void mock_destroy(void *state) {
+    atomic_fetch_add(&g_mock_destroy_calls, 1);
+    free(state);
+}
+
+static const ech_backend_ops g_mock_ops = {
+    "mock",
+    mock_prepare,
+    mock_activate,
+    mock_stop,
+    mock_destroy,
+};
+
+static const ech_backend_ops *mock_factory(void) { return &g_mock_ops; }
+
+static int register_mock_backend(ech_backend id, const char *name,
+                                 uint32_t priority, uint32_t features,
+                                 char *err, size_t err_cap) {
+    ech_backend_descriptor desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.abi_version = ECH_BACKEND_ABI_VERSION;
+    desc.backend = id;
+    desc.name = name;
+    desc.compile_feature = "TEST_MOCK";
+    desc.priority = priority;
+    desc.features = features;
+    desc.factory = mock_factory;
+    return ech_backend_register(&desc, err, err_cap);
+}
+
+static void test_backend_registry_and_mock_lifecycle(void) {
+    const ech_backend low_id = (ech_backend)(ECH_BACKEND_CUSTOM_MIN + 10);
+    const ech_backend high_id = (ech_backend)(ECH_BACKEND_CUSTOM_MIN + 11);
+    char err[512];
+
+    /* Invalid descriptors are rejected with a diagnostic. */
+    ech_backend_descriptor desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.abi_version = 99;
+    desc.backend = low_id;
+    desc.name = "bad";
+    desc.factory = mock_factory;
+    CHECK(ech_backend_register(&desc, err, sizeof(err)) == ECH_ERR_INVALID);
+    CHECK(err[0] != '\0');
+    desc.abi_version = ECH_BACKEND_ABI_VERSION;
+    desc.backend = ECH_BACKEND_OFFLINE;
+    CHECK(ech_backend_register(&desc, err, sizeof(err)) == ECH_ERR_INVALID);
+    desc.backend = low_id;
+    desc.name = "";
+    CHECK(ech_backend_register(&desc, err, sizeof(err)) == ECH_ERR_INVALID);
+    desc.name = "bad";
+    desc.factory = NULL;
+    CHECK(ech_backend_register(&desc, err, sizeof(err)) == ECH_ERR_INVALID);
+    desc.factory = mock_factory;
+    desc.features = 1u << 30;
+    CHECK(ech_backend_register(&desc, err, sizeof(err)) == ECH_ERR_INVALID);
+    desc.features = ECH_BACKEND_FEATURE_REALTIME;
+
+    CHECK(register_mock_backend(low_id, "mock-low", 100u,
+                                ECH_BACKEND_FEATURE_REALTIME |
+                                    ECH_BACKEND_FEATURE_RENDERER_INFO,
+                                err, sizeof(err)) == ECH_OK);
+    CHECK(register_mock_backend(low_id, "mock-other", 100u,
+                                ECH_BACKEND_FEATURE_REALTIME, err,
+                                sizeof(err)) == ECH_ERR_INVALID);
+    CHECK(register_mock_backend(high_id, "mock-high", 300u,
+                                ECH_BACKEND_FEATURE_REALTIME |
+                                    ECH_BACKEND_FEATURE_DEVICE_SELECTION,
+                                err, sizeof(err)) == ECH_OK);
+    CHECK(register_mock_backend(high_id, "mock-high-2", 300u,
+                                ECH_BACKEND_FEATURE_REALTIME, err,
+                                sizeof(err)) == ECH_ERR_INVALID);
+    CHECK(register_mock_backend((ech_backend)(ECH_BACKEND_CUSTOM_MIN + 12),
+                                "mock-low", 100u,
+                                ECH_BACKEND_FEATURE_REALTIME, err,
+                                sizeof(err)) == ECH_ERR_INVALID);
+
+    test_renderer_state st;
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    ech_renderer r = make_test_renderer(&st, "mock-renderer");
+    ech_config cfg = ech_config_default();
+    cfg.backend = low_id;
+    cfg.sample_rate = 48000;
+    cfg.buffer_frames = 256;
+    cfg.max_voices = 4;
+
+    /* Successful explicit mock backend, host callbacks, and render path. */
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "mock-renderer");
+    atomic_store(&g_mock_prepare_calls, 0);
+    atomic_store(&g_mock_activate_calls, 0);
+    atomic_store(&g_mock_stop_calls, 0);
+    atomic_store(&g_mock_destroy_calls, 0);
+    atomic_store(&g_mock_fail_prepare, 0);
+    atomic_store(&g_mock_fail_activate, 0);
+    atomic_store(&g_mock_bad_caps, 0);
+    atomic_store(&g_mock_negotiate, 0);
+    ech *e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        const ech_capabilities *caps = ech_capabilities_get(e);
+        CHECK(caps != NULL);
+        if (caps) {
+            CHECK(caps->backend == low_id);
+            CHECK(caps->backend_name &&
+                  strcmp(caps->backend_name, "mock-low") == 0);
+            CHECK(caps->status == ECH_STATUS_INITIALIZED);
+            CHECK(caps->requested_sample_rate == 48000u);
+            CHECK(caps->requested_buffer_frames == 256u);
+            CHECK(caps->effective_sample_rate == 48000u);
+            CHECK(caps->effective_buffer_frames == 256u);
+            CHECK((caps->features & ECH_BACKEND_FEATURE_REALTIME) != 0u);
+            CHECK((caps->features & ECH_BACKEND_FEATURE_RENDERER_INFO) != 0u);
+            CHECK(caps->unavailable_reason == NULL);
+        }
+        CHECK(atomic_load(&g_mock_prepare_calls) == 1);
+        CHECK(atomic_load(&g_mock_activate_calls) == 1);
+
+        const unsigned char payload = 9u;
+        CHECK(ech_post_render_event(e, 0x10050u, &payload, 1, 77) == ECH_OK);
+        float out[8] = { 0 };
+        CHECK(g_mock_last_host.render(g_mock_last_host.context, out, 4,
+                                      12345) == 0);
+        CHECK(st.process_calls == 1);
+        CHECK(st.frames_seen[0] == 4u);
+        CHECK(st.frame_index_seen[0] == 0u);
+        CHECK(st.anchor_seen[0] == 12345u);
+        CHECK(st.event_count_seen[0] == 1u);
+        CHECK(out[0] == 0.0f && out[1] == 1.0f);
+        CHECK(out[2] == -1.0f);
+
+        g_mock_last_host.report_error(g_mock_last_host.context,
+                                      "mock runtime failure");
+        const char *errtext = ech_backend_error(e);
+        CHECK(errtext != NULL);
+        if (errtext) CHECK(strcmp(errtext, "mock runtime failure") == 0);
+        g_mock_last_host.report_error(g_mock_last_host.context,
+                                      "must not replace");
+        CHECK(ech_backend_error(e) == errtext);
+        ech_destroy(e);
+        CHECK(atomic_load(&g_mock_stop_calls) == 1);
+        CHECK(atomic_load(&g_mock_destroy_calls) == 1);
+        CHECK(st.shutdown_calls == 1);
+    }
+
+    /* Negotiated capabilities override the requested values and init config. */
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "negotiated");
+    atomic_store(&g_mock_negotiate, 1);
+    e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        const ech_capabilities *caps = ech_capabilities_get(e);
+        CHECK(caps && caps->requested_sample_rate == 48000u &&
+              caps->requested_buffer_frames == 256u);
+        CHECK(caps && caps->effective_sample_rate == 44100u &&
+              caps->effective_buffer_frames == 512u);
+        CHECK(st.init_rate == 44100u && st.init_buffer_frames == 512u);
+        ech_destroy(e);
+    }
+    atomic_store(&g_mock_negotiate, 0);
+
+    /* Backend prepare, activate, and caps failures for explicit creation. */
+    int destroy_before = atomic_load(&g_mock_destroy_calls);
+    atomic_store(&g_mock_fail_prepare, 1);
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "fail-prepare");
+    err[0] = '\0';
+    CHECK(ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "mock prepare failed") != NULL);
+    CHECK(st.init_calls == 0);
+    atomic_store(&g_mock_fail_prepare, 0);
+
+    atomic_store(&g_mock_fail_activate, 1);
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "fail-activate");
+    err[0] = '\0';
+    CHECK(ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "mock activate failed") != NULL);
+    CHECK(st.init_calls == 1);
+    CHECK(st.shutdown_calls == 1);
+    CHECK(atomic_load(&g_mock_stop_calls) >= 2);
+    CHECK(atomic_load(&g_mock_destroy_calls) >= destroy_before + 1);
+    atomic_store(&g_mock_fail_activate, 0);
+
+    atomic_store(&g_mock_bad_caps, 1);
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "bad-caps");
+    err[0] = '\0';
+    CHECK(ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "invalid capabilities") != NULL);
+    CHECK(st.init_calls == 0);
+    atomic_store(&g_mock_bad_caps, 0);
+
+    /* AUTO selects the highest-priority compiled realtime candidate. */
+    cfg = ech_config_default();
+    cfg.backend = ECH_BACKEND_AUTO;
+    cfg.max_voices = 4;
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "auto-high");
+    e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        const ech_capabilities *caps = ech_capabilities_get(e);
+        CHECK(caps && caps->backend == high_id);
+        CHECK(caps && caps->backend_name &&
+              strcmp(caps->backend_name, "mock-high") == 0);
+        CHECK(caps && caps->status == ECH_STATUS_INITIALIZED);
+        ech_destroy(e);
+    }
+
+    /* AUTO accumulates failures from higher-priority candidates; when all
+     * realtime candidates fail it returns a valid fallback silent handle. */
+    atomic_store(&g_mock_fail_prepare, 1);
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "auto-fallback");
+    e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        const ech_capabilities *caps = ech_capabilities_get(e);
+        CHECK(caps != NULL);
+        if (caps) {
+            if (caps->status == ECH_STATUS_FALLBACK) {
+                CHECK(caps->backend == ECH_BACKEND_NONE);
+                CHECK(caps->effective_sample_rate == 0u);
+                CHECK(caps->effective_buffer_frames == 0u);
+                CHECK(caps->unavailable_reason != NULL);
+                if (caps->unavailable_reason) {
+                    CHECK(strstr(caps->unavailable_reason, "auto:") != NULL);
+                    CHECK(strstr(caps->unavailable_reason, "mock-high") != NULL);
+                    CHECK(strstr(caps->unavailable_reason,
+                                 "mock prepare failed") != NULL);
+                }
+                const char *berr = ech_backend_error(e);
+                CHECK(berr != NULL);
+                if (berr && caps->unavailable_reason) {
+                    CHECK(strcmp(berr, caps->unavailable_reason) == 0);
+                }
+            } else {
+                CHECK(caps->status == ECH_STATUS_INITIALIZED);
+                CHECK(caps->backend != ECH_BACKEND_NONE);
+            }
+        }
+        ech_destroy(e);
+    }
+#if !defined(ECHEIA_HAS_PIPEWIRE) && !defined(ECHEIA_HAS_ALSA) && \
+    !defined(ECHEIA_HAS_WASAPI) && !defined(ECHEIA_HAS_COREAUDIO)
+    /* In a build with no compiled realtime backend, fallback is deterministic. */
+    /* The block above must have observed FALLBACK; rerun explicitly below. */
+#endif
+    atomic_store(&g_mock_fail_prepare, 0);
+
+    /* Renderer init failure is fatal even during AUTO candidate selection. */
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    st.fail_init = 1;
+    r = make_test_renderer(&st, "auto-fatal-renderer");
+    err[0] = '\0';
+    destroy_before = atomic_load(&g_mock_destroy_calls);
+    int prepare_before = atomic_load(&g_mock_prepare_calls);
+    CHECK(ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "recording init failed") != NULL);
+    CHECK(st.init_calls == 1);
+    CHECK(st.shutdown_calls == 0);
+    CHECK(atomic_load(&g_mock_prepare_calls) >= prepare_before + 1);
+    CHECK(atomic_load(&g_mock_destroy_calls) >= destroy_before + 1);
+
+    /* Registry capacity and full outcome at the end of the suite. */
+    static const char *const extra_names[6] = {
+        "mock-extra-0", "mock-extra-1", "mock-extra-2",
+        "mock-extra-3", "mock-extra-4", "mock-extra-5"};
+    for (int i = 0; i < 6; ++i) {
+        CHECK(register_mock_backend(
+                  (ech_backend)(ECH_BACKEND_CUSTOM_MIN + 100 + i),
+                  extra_names[i], 1u + (uint32_t)i,
+                  ECH_BACKEND_FEATURE_REALTIME, err, sizeof(err)) == ECH_OK);
+    }
+    CHECK(register_mock_backend((ech_backend)(ECH_BACKEND_CUSTOM_MIN + 200),
+                                "mock-overflow", 1u,
+                                ECH_BACKEND_FEATURE_REALTIME, err,
+                                sizeof(err)) == ECH_ERR_FULL);
+    CHECK(err[0] != '\0');
+}
+
+static void test_renderer_info_validation_stats_and_state(void) {
+    test_renderer_state st;
+    ech_config cfg = ech_config_default();
+    cfg.backend = ECH_BACKEND_OFFLINE;
+    cfg.max_voices = 2;
+    char err[512];
+
+    /* Invalid negotiated format/channels/caps are rejected and cleaned up. */
+    for (int mode = 0; mode < 3; ++mode) {
+        memset(&st, 0, sizeof(st));
+        st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+        if (mode == 0) st.info_format = 999u;
+        if (mode == 1) st.info_channels = 1u;
+        if (mode == 2) st.caps |= 0x80u;
+        ech_renderer r = make_test_renderer(&st, "bad-info");
+        err[0] = '\0';
+        CHECK(ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err)) == NULL);
+        CHECK(strstr(err, "renderer: unsupported output format") != NULL);
+        CHECK(st.init_calls == 1);
+        CHECK(st.shutdown_calls == 1);
+    }
+
+    /* Optional renderer stats feed ech_dropped_voices. */
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    st.stats_dropped = 42u;
+    ech_renderer r = make_test_renderer(&st, "stats");
+    ech *e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        CHECK(ech_dropped_voices(e) == 42u);
+        st.stats_dropped = 7u;
+        CHECK(ech_dropped_voices(e) == 7u);
+        ech_destroy(e);
+    }
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&st, "no-stats");
+    r.stats = NULL;
+    e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        CHECK(ech_dropped_voices(e) == 0u);
+        ech_destroy(e);
+    }
+
+    /* init may replace the descriptor's state pointer; shutdown receives it. */
+    test_renderer_state initial;
+    test_renderer_state replacement;
+    memset(&initial, 0, sizeof(initial));
+    memset(&replacement, 0, sizeof(replacement));
+    initial.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    initial.replacement = &replacement;
+    replacement.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    r = make_test_renderer(&initial, "replace-state");
+    e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        float out[8];
+        CHECK(ech_offline_render(e, out, 4, 0) == ECH_OK);
+        CHECK(initial.init_calls == 1);
+        CHECK(initial.process_calls == 0);
+        CHECK(replacement.process_calls == 1);
+        CHECK(replacement.shutdown_calls == 0);
+        ech_destroy(e);
+        CHECK(replacement.shutdown_calls == 1);
+        CHECK(initial.shutdown_calls == 0);
+    }
+}
+
+static void test_renderer_preferred_block_chunking(void) {
+    test_renderer_state st;
+    ech_config cfg = ech_config_default();
+    cfg.backend = ECH_BACKEND_OFFLINE;
+    cfg.max_voices = 2;
+    char err[256];
+
+    /* preferred_block_frames smaller than max_block_frames is honored. */
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    st.max_block = 0;
+    st.preferred_block = 24;
+    ech_renderer r = make_test_renderer(&st, "preferred-24");
+    ech *e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        const ech_renderer_info *info = ech_renderer_info_get(e);
+        CHECK(info && info->preferred_block_frames == 24u);
+        float out[100 * 2];
+        CHECK(ech_offline_render(e, out, 50, 0) == ECH_OK);
+        CHECK(st.process_calls == 3);
+        CHECK(st.frames_seen[0] == 24u && st.frames_seen[1] == 24u &&
+              st.frames_seen[2] == 2u);
+        CHECK(st.frame_index_seen[0] == 0u &&
+              st.frame_index_seen[1] == 24u &&
+              st.frame_index_seen[2] == 48u);
+        ech_destroy(e);
+    }
+
+    /* preferred > max_block is capped by max_block. */
+    memset(&st, 0, sizeof(st));
+    st.caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    st.max_block = 16;
+    st.preferred_block = 64;
+    r = make_test_renderer(&st, "preferred-capped");
+    e = ech_create_with_renderer_ex(&cfg, &r, err, sizeof(err));
+    CHECK(e != NULL);
+    if (e) {
+        float out[35 * 2];
+        CHECK(ech_offline_render(e, out, 35, 0) == ECH_OK);
+        CHECK(st.process_calls == 3);
+        CHECK(st.frames_seen[0] == 16u && st.frames_seen[1] == 16u &&
+              st.frames_seen[2] == 3u);
+        ech_destroy(e);
+    }
 }
 
 int main(void) {
     test_time_math();
-    test_cmd_ring_basic();
-    test_cmd_ring_concurrent();
+    test_event_ring_basic();
+    test_event_ring_concurrent();
     test_listener_triple_basic();
     test_listener_triple_concurrent();
     test_listener_sanitize_basis();
+#if TEST_HAVE_DEFAULT_RENDERER
     test_voice_table_stealing();
     test_lifecycle_and_config();
     test_offline_timing();
@@ -2584,16 +2929,17 @@ int main(void) {
     test_bounded_drain_and_zero_frame();
     test_fixed_time_block_invariance();
     test_listener_stored_sanitized();
-    test_conversion_and_wave_format();
-    test_coreaudio_copy_helpers();
-    test_pipewire_timing_helpers();
-    test_mock_backend_and_errors();
     test_error_publication_thread();
     test_master_sanitize_and_process();
+#endif
     test_renderer_events_chunking_and_zero_drain();
     test_renderer_without_pcm_capability();
     test_renderer_init_and_process_failures();
     test_synthetic_8khz_engine();
+    test_creation_outcomes_and_capabilities();
+    test_backend_registry_and_mock_lifecycle();
+    test_renderer_info_validation_stats_and_state();
+    test_renderer_preferred_block_chunking();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

@@ -5,7 +5,7 @@
  * delay + ILD head-shadow low-pass + elevation spectral tilt), denormal
  * flushing, and master limiter.
  */
-#include "echeia_internal.h"
+#include "echeia_default_internal.h"
 
 #define ECH_PI 3.14159265358979323846
 #define ECH_MIN_DISTANCE_EPS 1e-6
@@ -169,13 +169,13 @@ static void mix_voice_spatial_setup(ech_voice_slot *voice,
                   &voice->ctl_high_gain_target, (float)high_gain, frames);
 }
 
-void ech_mix_voice(ech *engine, ech_voice_slot *voice,
+void ech_mix_voice(ech_default_state *state, ech_voice_slot *voice,
                    const ech_listener_basis *basis, float *out,
                    uint32_t frames, uint32_t start_frame) {
-    if (!engine || !voice || !out || !basis) return;
+    if (!state || !voice || !out || !basis) return;
     if (start_frame >= frames) return;
 
-    const uint32_t rate = engine->caps.sample_rate;
+    const uint32_t rate = state->sample_rate;
     const ech_pcm *pcm = &voice->pcm;
 
     if (voice->spatial) {

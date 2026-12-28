@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 const std = @import("std");
+const build_options = @import("build_options");
 const echeia = @import("echeia");
 
 fn expectNear(actual: f32, expected: f32, tolerance: f32) !void {
     try std.testing.expect(@abs(actual - expected) <= tolerance);
+}
+
+fn requireDefaultRenderer() !void {
+    if (!build_options.has_default_renderer) return error.SkipZigTest;
 }
 
 fn makeOffline(comptime max_voices: u32) !*echeia.Engine {
@@ -14,10 +19,11 @@ fn makeOffline(comptime max_voices: u32) !*echeia.Engine {
 }
 
 test "version constants and defaults mirror echeia.h" {
-    try std.testing.expectEqual(@as(u32, 1), echeia.version_major);
-    try std.testing.expectEqual(@as(u32, 1), echeia.version_minor);
+    try std.testing.expectEqual(@as(u32, 2), echeia.version_major);
+    try std.testing.expectEqual(@as(u32, 0), echeia.version_minor);
     try std.testing.expectEqual(@as(u32, 0), echeia.version_patch);
-    try std.testing.expectEqualStrings("1.1.0", echeia.version_string);
+    try std.testing.expectEqualStrings("2.0.0", echeia.version_string);
+    try std.testing.expectEqual(build_options.has_default_renderer, echeia.has_default_renderer);
 
     try std.testing.expectEqual(@as(echeia.Backend, 0), echeia.backend_none);
     try std.testing.expectEqual(@as(echeia.Backend, 1), echeia.backend_auto);
@@ -26,6 +32,20 @@ test "version constants and defaults mirror echeia.h" {
     try std.testing.expectEqual(@as(echeia.Backend, 4), echeia.backend_wasapi);
     try std.testing.expectEqual(@as(echeia.Backend, 5), echeia.backend_coreaudio);
     try std.testing.expectEqual(@as(echeia.Backend, 6), echeia.backend_offline);
+    try std.testing.expectEqual(@as(echeia.Backend, 0x10000), echeia.backend_custom_min);
+
+    try std.testing.expectEqual(@as(echeia.EngineStatus, 0), echeia.status_initialized);
+    try std.testing.expectEqual(@as(echeia.EngineStatus, 1), echeia.status_silent);
+    try std.testing.expectEqual(@as(echeia.EngineStatus, 2), echeia.status_fallback);
+    try std.testing.expectEqual(@as(echeia.EngineStatus, 3), echeia.status_renderer_failed);
+
+    try std.testing.expectEqual(@as(u32, 1), echeia.feature_offline);
+    try std.testing.expectEqual(@as(u32, 2), echeia.feature_realtime);
+    try std.testing.expectEqual(@as(u32, 4), echeia.feature_device_selection);
+    try std.testing.expectEqual(@as(u32, 8), echeia.feature_hotplug);
+    try std.testing.expectEqual(@as(u32, 16), echeia.feature_renderer_info);
+    try std.testing.expectEqual(@as(u32, 2), echeia.renderer_abi_version);
+    try std.testing.expectEqual(@as(u32, 1), echeia.render_format_f32_interleaved);
 
     try std.testing.expectEqual(@as(u32, 1), echeia.update_position);
     try std.testing.expectEqual(@as(u32, 2), echeia.update_gain);
@@ -49,7 +69,25 @@ test "version constants and defaults mirror echeia.h" {
     try std.testing.expectEqual(@as(u8, 128), desc.priority);
 }
 
+test "default renderer build option controls default creation" {
+    var cfg = echeia.defaultConfig();
+    cfg.backend = echeia.backend_none;
+    var err = std.mem.zeroes([256]u8);
+    const engine = echeia.createEx(&cfg, err[0..]);
+    if (build_options.has_default_renderer) {
+        try std.testing.expect(engine != null);
+        defer echeia.destroy(engine.?);
+        try std.testing.expectEqual(@as(u8, 0), err[0]);
+    } else {
+        try std.testing.expect(engine == null);
+        const text = std.mem.sliceTo(&err, 0);
+        try std.testing.expect(std.mem.indexOf(u8, text, "default renderer") != null);
+        try std.testing.expect(echeia.create(&cfg) == null);
+    }
+}
+
 test "offline render accepts empty and even slices, rejects odd" {
+    try requireDefaultRenderer();
     const engine = try makeOffline(2);
     defer echeia.destroy(engine);
 
@@ -61,6 +99,7 @@ test "offline render accepts empty and even slices, rejects odd" {
 }
 
 test "NONE backend is a healthy silent handle with validated no-ops" {
+    try requireDefaultRenderer();
     var cfg = echeia.defaultConfig();
     cfg.backend = echeia.backend_none;
     const engine = echeia.create(&cfg) orelse return error.UnexpectedNull;
@@ -70,8 +109,12 @@ test "NONE backend is a healthy silent handle with validated no-ops" {
     try std.testing.expectEqual(echeia.backend_none, caps.backend);
     try std.testing.expectEqualStrings("none", echeia.cString(caps.backend_name));
     try std.testing.expect(caps.unavailable_reason != null);
-    try std.testing.expectEqual(@as(u32, 48000), caps.sample_rate);
-    try std.testing.expectEqual(@as(u32, 256), caps.buffer_frames);
+    try std.testing.expectEqual(echeia.status_silent, caps.status);
+    try std.testing.expectEqual(@as(u32, 48000), caps.requested_sample_rate);
+    try std.testing.expectEqual(@as(u32, 256), caps.requested_buffer_frames);
+    try std.testing.expectEqual(@as(u32, 0), caps.effective_sample_rate);
+    try std.testing.expectEqual(@as(u32, 0), caps.effective_buffer_frames);
+    try std.testing.expectEqual(@as(u32, 0), caps.features);
     try std.testing.expect(echeia.backendError(engine) == null);
     try std.testing.expectEqual(@as(u64, 0), echeia.droppedCommands(engine));
     try std.testing.expectEqual(@as(u64, 0), echeia.droppedVoices(engine));
@@ -101,6 +144,7 @@ test "NONE backend is a healthy silent handle with validated no-ops" {
 
 test "invalid configs fail create and voice-table drops are observable" {
     try std.testing.expect(echeia.create(&std.mem.zeroes(echeia.Config)) == null);
+    try requireDefaultRenderer();
 
     const engine = try makeOffline(1);
     defer echeia.destroy(engine);
@@ -134,6 +178,7 @@ test "invalid configs fail create and voice-table drops are observable" {
 }
 
 test "offline engine renders an immediate mono impulse and reports capabilities" {
+    try requireDefaultRenderer();
     const engine = try makeOffline(4);
     defer echeia.destroy(engine);
 
@@ -141,9 +186,13 @@ test "offline engine renders an immediate mono impulse and reports capabilities"
     try std.testing.expectEqual(echeia.backend_offline, caps.backend);
     try std.testing.expectEqualStrings("offline", echeia.cString(caps.backend_name));
     try std.testing.expect(caps.unavailable_reason == null);
-    try std.testing.expectEqual(@as(u32, 48000), caps.sample_rate);
-    try std.testing.expectEqual(@as(u32, 256), caps.buffer_frames);
+    try std.testing.expectEqual(echeia.status_initialized, caps.status);
+    try std.testing.expectEqual(@as(u32, 48000), caps.requested_sample_rate);
+    try std.testing.expectEqual(@as(u32, 256), caps.requested_buffer_frames);
+    try std.testing.expectEqual(@as(u32, 48000), caps.effective_sample_rate);
+    try std.testing.expectEqual(@as(u32, 256), caps.effective_buffer_frames);
     try std.testing.expectEqual(@as(u32, 4), caps.max_voices);
+    try std.testing.expectEqual(echeia.feature_offline | echeia.feature_renderer_info, caps.features);
     try std.testing.expect(echeia.nowNs() > 0);
 
     const impulse = [_]f32{1.0};
@@ -168,6 +217,7 @@ test "offline engine renders an immediate mono impulse and reports capabilities"
 }
 
 test "sub-buffer scheduling, pending voices, and stop" {
+    try requireDefaultRenderer();
     const engine = try makeOffline(4);
     defer echeia.destroy(engine);
 
@@ -215,6 +265,7 @@ test "sub-buffer scheduling, pending voices, and stop" {
 }
 
 test "listener, master gain, and spatial pan" {
+    try requireDefaultRenderer();
     const engine = try makeOffline(4);
     defer echeia.destroy(engine);
 

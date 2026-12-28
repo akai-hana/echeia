@@ -11,42 +11,103 @@ permissions:
 jobs:
   linux-cmake:
     name: Linux CMake (${{ matrix.compiler }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         compiler: [gcc, clang]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev
+          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev mandoc
       - name: Configure
         run: >
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_C_COMPILER=${{ matrix.compiler }}
+          -DCMAKE_C_FLAGS="-Werror"
       - name: Build
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Lint documentation and check header isolation
+        run: |
+          mandoc -Tlint -Werror man/echeia.3
+          cmake -DSOURCE_DIR="$PWD" -P cmake/check_docs.cmake
+          cmake -DSOURCE_DIR="$PWD" -DCOMPILER="${{ matrix.compiler }}" \
+            -DWORK_DIR="$PWD/build/header-check" \
+            -P cmake/check_headers.cmake
       - name: Build core + offline only
         run: |
           cmake -S . -B build-offline -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
+            -DCMAKE_C_FLAGS="-Werror" \
             -DECHEIA_ENABLE_PIPEWIRE=OFF -DECHEIA_ENABLE_ALSA=OFF
           cmake --build build-offline --parallel
           ctest --test-dir build-offline --output-on-failure
+      - name: Build with default renderer disabled
+        run: |
+          cmake -S . -B build-custom -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DECHEIA_ENABLE_DEFAULT_RENDERER=OFF \
+            -DECHEIA_ENABLE_PIPEWIRE=OFF -DECHEIA_ENABLE_ALSA=OFF
+          cmake --build build-custom --parallel
+          ctest --test-dir build-custom --output-on-failure
+
+  linux-default-renderer-off:
+    name: Linux installed custom renderer (default renderer OFF)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Configure, test, and install
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DECHEIA_ENABLE_DEFAULT_RENDERER=OFF \
+            -DECHEIA_ENABLE_PIPEWIRE=OFF -DECHEIA_ENABLE_ALSA=OFF
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+          cmake --install build --prefix "$RUNNER_TEMP/echeia-prefix"
+          grep -F -- "-DECHEIA_HAS_DEFAULT_RENDERER=0" \
+            "$RUNNER_TEMP/echeia-prefix/lib/pkgconfig/echeia.pc"
+          test -f "$RUNNER_TEMP/echeia-prefix/include/echeia_all.h"
+          test -f "$RUNNER_TEMP/echeia-prefix/share/man/man3/echeia.3"
+      - name: Installed custom-renderer consumer (pkg-config)
+        run: |
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/echeia-prefix/lib/pkgconfig"
+          pkg-config --modversion echeia
+          cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
+            examples/custom_renderer.c -o "$RUNNER_TEMP/custom-consumer" \
+            $(pkg-config --cflags --libs --static echeia)
+          "$RUNNER_TEMP/custom-consumer"
+      - name: Installed custom-renderer consumer (CMake package)
+        run: |
+          mkdir -p "$RUNNER_TEMP/custom-consumer"
+          cp examples/custom_renderer.c "$RUNNER_TEMP/custom-consumer/main.c"
+          cat > "$RUNNER_TEMP/custom-consumer/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(echeia_custom_consumer LANGUAGES C)
+          find_package(echeia CONFIG REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE echeia::echeia)
+          EOF
+          cmake -S "$RUNNER_TEMP/custom-consumer" \
+            -B "$RUNNER_TEMP/custom-consumer/build" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/echeia-prefix"
+          cmake --build "$RUNNER_TEMP/custom-consumer/build"
+          "$RUNNER_TEMP/custom-consumer/build/consumer"
 
   linux-sanitizers:
     name: Linux Clang ASan + UBSan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev
+          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev mandoc
       - name: Configure
         run: |
           cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug \
@@ -60,17 +121,30 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      - name: Build and test default renderer disabled under sanitizers
+        run: |
+          cmake -S . -B build-san-custom -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DECHEIA_ENABLE_DEFAULT_RENDERER=OFF \
+            -DECHEIA_ENABLE_PIPEWIRE=OFF -DECHEIA_ENABLE_ALSA=OFF
+          cmake --build build-san-custom --parallel
+          ctest --test-dir build-san-custom --output-on-failure
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
 
   linux-zig:
     name: Linux Zig
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
       - name: Check Zig formatting
@@ -81,24 +155,66 @@ jobs:
         run: zig build
       - name: Test core + offline only
         run: zig build test -Dpipewire=false -Dalsa=false
+      - name: Test default renderer disabled
+        run: zig build test -Ddefault_renderer=false -Dpipewire=false -Dalsa=false
+      - name: Install and verify packaging files
+        run: |
+          zig build install --prefix "$RUNNER_TEMP/zig-prefix" \
+            -Ddefault_renderer=false -Dpipewire=false -Dalsa=false
+          for h in echeia.h echeia_renderer.h echeia_offline.h \
+            echeia_backend.h echeia_all.h; do
+            test -f "$RUNNER_TEMP/zig-prefix/include/$h"
+          done
+          test -f "$RUNNER_TEMP/zig-prefix/lib/libecheia.a"
+          test -f "$RUNNER_TEMP/zig-prefix/lib/pkgconfig/echeia.pc"
+          test -f "$RUNNER_TEMP/zig-prefix/lib/cmake/echeia/echeiaConfig.cmake"
+          test -f "$RUNNER_TEMP/zig-prefix/share/man/man3/echeia.3"
+          test -f "$RUNNER_TEMP/zig-prefix/share/doc/echeia/README.md"
+          test -f "$RUNNER_TEMP/zig-prefix/share/doc/echeia/LICENSE"
+      - name: Zig installed custom-renderer consumer
+        run: |
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/zig-prefix/lib/pkgconfig"
+          cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
+            examples/custom_renderer.c -o "$RUNNER_TEMP/custom-consumer" \
+            $(pkg-config --cflags --libs --static echeia)
+          "$RUNNER_TEMP/custom-consumer"
+          mkdir -p "$RUNNER_TEMP/zig-consumer"
+          cp examples/custom_renderer.c "$RUNNER_TEMP/zig-consumer/main.c"
+          cat > "$RUNNER_TEMP/zig-consumer/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(echeia_zig_consumer LANGUAGES C)
+          find_package(echeia CONFIG REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE echeia::echeia)
+          EOF
+          cmake -S "$RUNNER_TEMP/zig-consumer" \
+            -B "$RUNNER_TEMP/zig-consumer/build" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/zig-prefix"
+          cmake --build "$RUNNER_TEMP/zig-consumer/build"
+          "$RUNNER_TEMP/zig-consumer/build/consumer"
 
   linux-packaging:
     name: Linux install consumers
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev
+          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev mandoc
       - name: Build and install
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Werror"
           cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
           cmake --install build --prefix "$RUNNER_TEMP/echeia-prefix"
           test -f "$RUNNER_TEMP/echeia-prefix/share/doc/echeia/LICENSE"
           test -f "$RUNNER_TEMP/echeia-prefix/share/doc/echeia/README.md"
           test -f "$RUNNER_TEMP/echeia-prefix/share/man/man3/echeia.3"
+          for h in echeia.h echeia_renderer.h echeia_offline.h \
+            echeia_backend.h echeia_all.h; do
+            test -f "$RUNNER_TEMP/echeia-prefix/include/$h"
+          done
       - name: CMake find_package consumer
         run: |
           mkdir -p "$RUNNER_TEMP/cmake-consumer"
@@ -111,6 +227,7 @@ jobs:
           EOF
           cat > "$RUNNER_TEMP/cmake-consumer/main.c" <<'EOF'
           #include <echeia.h>
+          #include <echeia_offline.h>
           int main(void) {
               ech_config cfg = ech_config_default();
               cfg.backend = ECH_BACKEND_OFFLINE;
@@ -126,13 +243,30 @@ jobs:
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/echeia-prefix"
           cmake --build "$RUNNER_TEMP/cmake-consumer/build"
           "$RUNNER_TEMP/cmake-consumer/build/consumer"
-      - name: pkg-config consumer
+      - name: Installed custom-renderer consumer (CMake package)
+        run: |
+          mkdir -p "$RUNNER_TEMP/custom-consumer"
+          cp examples/custom_renderer.c "$RUNNER_TEMP/custom-consumer/main.c"
+          cat > "$RUNNER_TEMP/custom-consumer/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(echeia_custom_consumer LANGUAGES C)
+          find_package(echeia CONFIG REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE echeia::echeia)
+          EOF
+          cmake -S "$RUNNER_TEMP/custom-consumer" \
+            -B "$RUNNER_TEMP/custom-consumer/build" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/echeia-prefix"
+          cmake --build "$RUNNER_TEMP/custom-consumer/build"
+          "$RUNNER_TEMP/custom-consumer/build/consumer"
+      - name: pkg-config consumers
         run: |
           export PKG_CONFIG_PATH="$(dirname "$(find "$RUNNER_TEMP/echeia-prefix" -name echeia.pc | head -n 1)")"
           pkg-config --modversion echeia
           pkg-config --cflags --libs --static echeia
           cat > "$RUNNER_TEMP/pkg-consumer.c" <<'EOF'
           #include <echeia.h>
+          #include <echeia_offline.h>
           int main(void) {
               ech_config cfg = ech_config_default();
               cfg.backend = ECH_BACKEND_OFFLINE;
@@ -147,10 +281,18 @@ jobs:
           cc "$RUNNER_TEMP/pkg-consumer.c" -o "$RUNNER_TEMP/pkg-consumer" \
             $(pkg-config --cflags --libs --static echeia)
           "$RUNNER_TEMP/pkg-consumer"
+          cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
+            examples/custom_renderer.c -o "$RUNNER_TEMP/pkg-custom-consumer" \
+            $(pkg-config --cflags --libs --static echeia)
+          "$RUNNER_TEMP/pkg-custom-consumer"
       - name: C++17 header smoke
         run: |
           cat > "$RUNNER_TEMP/header-smoke.cpp" <<'EOF'
+          #include <echeia_renderer.h>
           #include <echeia.h>
+          #include <echeia_offline.h>
+          #include <echeia_backend.h>
+          #include <echeia_all.h>
           int main() {
               ech_config cfg = ech_config_default();
               cfg.backend = ECH_BACKEND_OFFLINE;
@@ -160,16 +302,16 @@ jobs:
               return 0;
           }
           EOF
-          c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude "$RUNNER_TEMP/header-smoke.cpp" \
+          c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Iinclude "$RUNNER_TEMP/header-smoke.cpp" \
             build/libecheia.a -o "$RUNNER_TEMP/header-smoke" \
             $(pkg-config --libs --static libpipewire-0.3 alsa) -lm -lpthread
           "$RUNNER_TEMP/header-smoke"
 
   windows-cmake:
     name: Windows CMake
-    runs-on: windows-latest
+    runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
       - name: Build
@@ -179,10 +321,10 @@ jobs:
 
   windows-zig:
     name: Windows Zig
-    runs-on: windows-latest
+    runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
       - name: Test
@@ -192,9 +334,9 @@ jobs:
 
   macos-cmake:
     name: macOS CMake
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
       - name: Build
@@ -204,10 +346,10 @@ jobs:
 
   macos-zig:
     name: macOS Zig
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
       - name: Test

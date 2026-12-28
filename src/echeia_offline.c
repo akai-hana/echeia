@@ -4,36 +4,48 @@
  * supplies exact period start timestamps to ech_offline_render(), which runs
  * the same transport/renderer path as real audio callbacks.
  */
+#include "echeia_offline.h"
 #include "echeia_internal.h"
 
-#include <string.h>
+#include <stdlib.h>
 
-static int offline_prepare(ech *engine, char *err, size_t err_cap) {
+static int offline_prepare(const ech_backend_config *config,
+                           const ech_backend_host *host,
+                           ech_backend_caps *caps, void **state_out,
+                           char *err, size_t err_cap) {
+    (void)host;
     (void)err;
     (void)err_cap;
-    engine->backend = NULL;
-    engine->caps.sample_rate = engine->config.sample_rate;
-    engine->caps.buffer_frames = engine->config.buffer_frames;
+    if (!config || !caps || !state_out) return -1;
+    void *memory = calloc(1, 1);
+    if (!memory) return -1;
+    caps->sample_rate = config->sample_rate;
+    caps->buffer_frames = config->buffer_frames;
+    *state_out = memory;
     return 0;
 }
 
-static int offline_activate(ech *engine, char *err, size_t err_cap) {
-    (void)engine;
+static int offline_activate(void *state, char *err, size_t err_cap) {
+    (void)state;
     (void)err;
     (void)err_cap;
     return 0;
 }
 
-static void offline_stop(ech *engine) { (void)engine; }
-static void offline_dispose(ech *engine) { (void)engine; }
+static void offline_stop(void *state) { (void)state; }
+static void offline_destroy(void *state) { free(state); }
 
-const ech_backend_ops ech_offline_ops = {
+static const ech_backend_ops ech_offline_ops = {
     "offline",
     offline_prepare,
     offline_activate,
     offline_stop,
-    offline_dispose,
+    offline_destroy,
 };
+
+const ech_backend_ops *ech_offline_backend_factory(void) {
+    return &ech_offline_ops;
+}
 
 int ech_offline_render(ech *engine, float *out, uint32_t frames,
                        uint64_t period_start_ns) {

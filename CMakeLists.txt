@@ -27,6 +27,8 @@ else()
 endif()
 option(ECHEIA_BUILD_TESTS "Build Echeia tests" ${ECHEIA_BUILD_TESTS_DEFAULT})
 option(ECHEIA_BUILD_EXAMPLES "Build Echeia examples" ${ECHEIA_BUILD_TESTS_DEFAULT})
+option(ECHEIA_ENABLE_DEFAULT_RENDERER
+    "Build the built-in default renderer and voice API" ON)
 
 set(ECHEIA_ENABLE_PIPEWIRE "AUTO" CACHE STRING
     "Enable the PipeWire backend on Linux: AUTO, ON, or OFF")
@@ -55,10 +57,23 @@ _echeia_normalize_backend_state(ECHEIA_ENABLE_ALSA ECHEIA_ALSA_STATE)
 
 set(ECHEIA_SOURCES
     src/echeia.c
-    src/echeia_mix.c
-    src/echeia_default.c
     src/echeia_offline.c
+    src/echeia_alsa.c
+    src/echeia_pipewire.c
+    src/echeia_wasapi.c
+    src/echeia_coreaudio.c
 )
+if(ECHEIA_ENABLE_DEFAULT_RENDERER)
+    list(APPEND ECHEIA_SOURCES
+        src/echeia_mix.c
+        src/echeia_default.c
+    )
+endif()
+
+set(ECHEIA_PC_CFLAGS "")
+if(NOT ECHEIA_ENABLE_DEFAULT_RENDERER)
+    set(ECHEIA_PC_CFLAGS "-DECHEIA_HAS_DEFAULT_RENDERER=0")
+endif()
 
 set(ECHEIA_PC_REQUIRES_PRIVATE "")
 set(ECHEIA_PC_LIBS_PRIVATE "")
@@ -69,11 +84,9 @@ set(ECHEIA_BUILT_WASAPI OFF)
 set(ECHEIA_BUILT_COREAUDIO OFF)
 
 if(WIN32)
-    list(APPEND ECHEIA_SOURCES src/echeia_wasapi.c)
     set(ECHEIA_BUILT_WASAPI ON)
     set(ECHEIA_PC_LIBS_PRIVATE "-lole32 -loleaut32 -luuid")
 elseif(APPLE)
-    list(APPEND ECHEIA_SOURCES src/echeia_coreaudio.c)
     set(ECHEIA_BUILT_COREAUDIO ON)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         find_package(Threads REQUIRED)
@@ -100,7 +113,6 @@ else()
             if(PkgConfig_FOUND)
                 pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
                 if(PIPEWIRE_FOUND)
-                    list(APPEND ECHEIA_SOURCES src/echeia_pipewire.c)
                     set(ECHEIA_BUILT_PIPEWIRE ON)
                     list(APPEND ECHEIA_PC_REQUIRES_PRIVATE libpipewire-0.3)
                 elseif(ECHEIA_PIPEWIRE_STATE STREQUAL "ON")
@@ -123,7 +135,6 @@ else()
             if(PkgConfig_FOUND)
                 pkg_check_modules(ALSA QUIET IMPORTED_TARGET alsa)
                 if(ALSA_FOUND)
-                    list(APPEND ECHEIA_SOURCES src/echeia_alsa.c)
                     set(ECHEIA_BUILT_ALSA ON)
                     list(APPEND ECHEIA_PC_REQUIRES_PRIVATE alsa)
                 elseif(ECHEIA_ALSA_STATE STREQUAL "ON")
@@ -173,6 +184,11 @@ target_include_directories(echeia PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
+if(ECHEIA_ENABLE_DEFAULT_RENDERER)
+    target_compile_definitions(echeia PUBLIC ECHEIA_HAS_DEFAULT_RENDERER=1)
+else()
+    target_compile_definitions(echeia PUBLIC ECHEIA_HAS_DEFAULT_RENDERER=0)
+endif()
 if(MSVC)
     target_compile_options(echeia PRIVATE /W4)
     if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
@@ -253,7 +269,13 @@ write_basic_package_version_file(
 install(TARGETS echeia EXPORT echeiaTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
-install(FILES include/echeia.h include/echeia_renderer.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES
+    include/echeia.h
+    include/echeia_renderer.h
+    include/echeia_offline.h
+    include/echeia_backend.h
+    include/echeia_all.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES LICENSE README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(FILES man/echeia.3 DESTINATION "${CMAKE_INSTALL_MANDIR}/man3")
 install(EXPORT echeiaTargets
@@ -317,10 +339,34 @@ if(ECHEIA_BUILD_TESTS)
         )
     endif()
     add_test(NAME test_echeia COMMAND test_echeia)
+    if(TARGET echeia_custom_renderer_example)
+        add_test(NAME custom_renderer_example
+            COMMAND echeia_custom_renderer_example)
+    endif()
     add_test(NAME version_consistency
         COMMAND "${CMAKE_COMMAND}"
             "-DEXPECTED_VERSION=${PROJECT_VERSION}"
             "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_version.cmake"
     )
+    add_test(NAME doc_symbols
+        COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_docs.cmake"
+    )
+    add_test(NAME header_self_containment
+        COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DCOMPILER=${CMAKE_C_COMPILER}"
+            "-DCOMPILER_ID=${CMAKE_C_COMPILER_ID}"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/header-check"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_headers.cmake"
+    )
+    find_program(MANDOC_EXECUTABLE mandoc)
+    if(MANDOC_EXECUTABLE)
+        add_test(NAME manpage_lint
+            COMMAND "${MANDOC_EXECUTABLE}" -Tlint -Werror
+                "${CMAKE_CURRENT_SOURCE_DIR}/man/echeia.3"
+        )
+    endif()
 endif()
