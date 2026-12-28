@@ -31,8 +31,13 @@ foreach(_case ${_cases})
     set(_obj "${WORK_DIR}/${_name}.obj")
     file(WRITE "${_src}" "${_include}int main(void) { return 0; }\n")
     if(_is_msvc)
-        set(_args /nologo /W4 /WX /I"${SOURCE_DIR}/include" /c "${_src}"
-            /Fo"${_obj}")
+        set(_args /nologo /W4 /WX "/I${SOURCE_DIR}/include" /c "${_src}"
+            "/Fo${_obj}")
+        foreach(_inc IN LISTS COMPILER_INCLUDE_DIRS)
+            if(NOT _inc STREQUAL "")
+                list(APPEND _args "/I${_inc}")
+            endif()
+        endforeach()
     else()
         set(_args -std=c11 -Wall -Wextra -Wpedantic -Werror
             "-I${SOURCE_DIR}/include" -c "${_src}" -o "${_obj}")
