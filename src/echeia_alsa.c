@@ -10,16 +10,18 @@
  * best-effort SCHED_FIFO priority and reports unrecoverable runtime errors
  * through the host callback. All buffers are preallocated during prepare().
  */
+#if !defined(_WIN32)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "echeia_backend.h"
 
 #if !defined(__linux__) || !defined(ECHEIA_HAS_ALSA)
 typedef int ech_alsa_unused_translation_unit;
 const ech_backend_ops *ech_alsa_backend_factory(void) { return NULL; }
 #else
-
-#if !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
-#endif
 
 #include <alsa/asoundlib.h>
 #include <errno.h>
@@ -401,15 +403,22 @@ static int alsa_activate(void *state, char *err, size_t err_cap) {
     return 0;
 }
 
+static void alsa_signal_wake(ech_alsa_state *st) {
+    if (st->wake_pipe[1] < 0) return;
+    const char byte = 1;
+    ssize_t rc;
+    do {
+        rc = write(st->wake_pipe[1], &byte, 1);
+    } while (rc < 0 && errno == EINTR);
+    (void)rc;
+}
+
 static void alsa_stop(void *state) {
     ech_alsa_state *st = (ech_alsa_state *)state;
     if (!st) return;
     atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
     atomic_store_explicit(&st->stop, 1, memory_order_release);
-    if (st->wake_pipe[1] >= 0) {
-        const char byte = 1;
-        (void)write(st->wake_pipe[1], &byte, 1);
-    }
+    alsa_signal_wake(st);
     if (st->thread_started) {
         pthread_join(st->thread, NULL);
         st->thread_started = 0;
@@ -422,10 +431,7 @@ static void alsa_destroy(void *state) {
     if (!st) return;
     atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
     atomic_store_explicit(&st->stop, 1, memory_order_release);
-    if (st->wake_pipe[1] >= 0) {
-        const char byte = 1;
-        (void)write(st->wake_pipe[1], &byte, 1);
-    }
+    alsa_signal_wake(st);
     if (st->thread_started) {
         pthread_join(st->thread, NULL);
         st->thread_started = 0;

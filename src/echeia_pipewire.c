@@ -8,16 +8,18 @@
  * the host callback into the mapped interleaved stereo buffer, and queues it.
  * All object setup/teardown and allocation happen in prepare/stop.
  */
+#if !defined(_WIN32)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "echeia_backend.h"
 
 #if !defined(__linux__) || !defined(ECHEIA_HAS_PIPEWIRE)
 typedef int ech_pipewire_unused_translation_unit;
 const ech_backend_ops *ech_pipewire_backend_factory(void) { return NULL; }
 #else
-
-#if !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
-#endif
 
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
@@ -384,8 +386,8 @@ static int pw_prepare(const ech_backend_config *config,
                            &ech_pw_stream_events, st);
 
     uint8_t pod_buffer[1024];
-    struct spa_pod_builder builder =
-        SPA_POD_BUILDER_INIT(pod_buffer, sizeof(pod_buffer));
+    struct spa_pod_builder builder;
+    spa_pod_builder_init(&builder, pod_buffer, sizeof(pod_buffer));
     struct spa_audio_info_raw info;
     memset(&info, 0, sizeof(info));
     info.format = SPA_AUDIO_FORMAT_F32_LE;

@@ -48,7 +48,8 @@ typedef struct ech_render_event {
     uint64_t timestamp_ns;
     uint64_t sequence;
     union {
-        max_align_t alignment;
+        long double alignment;
+        void *pointer;
         unsigned char bytes[ECH_RENDER_EVENT_PAYLOAD_MAX];
     } payload;
 } ech_render_event;

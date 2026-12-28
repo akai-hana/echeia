@@ -313,7 +313,7 @@ void ech_listener_sanitize(const ech_listener *input,
     }
     res.up = up;
 
-    ech_vec3 right;
+    ech_vec3 right = {0.0f, 0.0f, 0.0f};
     if (!cross_normalized(res.forward, res.up, &right)) {
         res.forward = def.forward;
         res.up = def.up;
@@ -326,7 +326,7 @@ ech_listener_basis ech_compute_listener_basis(const ech_listener *listener) {
     ech_listener_default(&def);
     ech_listener sanitized;
     ech_listener_sanitize(listener, &def, &sanitized);
-    ech_vec3 right;
+    ech_vec3 right = {0.0f, 0.0f, 0.0f};
     if (!cross_normalized(sanitized.forward, sanitized.up, &right)) {
         sanitized.forward = def.forward;
         sanitized.up = def.up;
