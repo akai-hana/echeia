@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(ECHEIA_HAS_DEFAULT_RENDERER) || ECHEIA_HAS_DEFAULT_RENDERER
+#if !defined(ECH_HAS_DEFAULT_RENDERER) || ECH_HAS_DEFAULT_RENDERER
 #include "echeia_default_internal.h"
 #define ECH_CORE_HAVE_DEFAULT_RENDERER 1
 #else

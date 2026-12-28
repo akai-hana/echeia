@@ -23,7 +23,7 @@ fn addSources(
     module.addCSourceFiles(.{ .files = files, .flags = flags });
 }
 
-const version = "2.0.1";
+const version = "3.0.0";
 
 fn installPackagingFiles(
     b: *std.Build,
@@ -34,13 +34,13 @@ fn installPackagingFiles(
     const os_tag = target.result.os.tag;
     const lib_name = if (os_tag == .windows) "echeia.lib" else "libecheia.a";
     const renderer_def = if (default_renderer)
-        "ECHEIA_HAS_DEFAULT_RENDERER=1"
+        "ECH_HAS_DEFAULT_RENDERER=1"
     else
-        "ECHEIA_HAS_DEFAULT_RENDERER=0";
+        "ECH_HAS_DEFAULT_RENDERER=0";
     const cflags_extra = if (default_renderer)
         ""
     else
-        " -DECHEIA_HAS_DEFAULT_RENDERER=0";
+        " -DECH_HAS_DEFAULT_RENDERER=0";
 
     var requires_private: []const u8 = "";
     var libs_private: []const u8 = "";
@@ -139,7 +139,7 @@ fn installPackagingFiles(
         \\set(PACKAGE_VERSION "{s}")
         \\if(PACKAGE_FIND_VERSION VERSION_GREATER PACKAGE_VERSION)
         \\  set(PACKAGE_VERSION_COMPATIBLE FALSE)
-        \\elseif(NOT PACKAGE_FIND_VERSION_MAJOR EQUAL 2)
+        \\elseif(NOT PACKAGE_FIND_VERSION_MAJOR EQUAL 3)
         \\  set(PACKAGE_VERSION_COMPATIBLE FALSE)
         \\else()
         \\  set(PACKAGE_VERSION_COMPATIBLE TRUE)
@@ -189,7 +189,7 @@ fn addBuildMacros(
     module: *std.Build.Module,
     default_renderer: bool,
 ) void {
-    module.addCMacro("ECHEIA_HAS_DEFAULT_RENDERER", if (default_renderer) "1" else "0");
+    module.addCMacro("ECH_HAS_DEFAULT_RENDERER", if (default_renderer) "1" else "0");
 }
 
 fn addPlatformMacros(
@@ -282,9 +282,9 @@ pub fn build(b: *std.Build) void {
     });
     translate_c.addIncludePath(b.path("include"));
     const default_renderer_flag: []const []const u8 = if (default_renderer)
-        &.{"-DECHEIA_HAS_DEFAULT_RENDERER=1"}
+        &.{"-DECH_HAS_DEFAULT_RENDERER=1"}
     else
-        &.{"-DECHEIA_HAS_DEFAULT_RENDERER=0"};
+        &.{"-DECH_HAS_DEFAULT_RENDERER=0"};
     translate_c.addCFlags(default_renderer_flag);
     const c_mod = translate_c.addModule("echeia_c");
 

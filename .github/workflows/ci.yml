@@ -70,7 +70,7 @@ jobs:
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
           cmake --install build --prefix "$RUNNER_TEMP/echeia-prefix"
-          grep -F -- "-DECHEIA_HAS_DEFAULT_RENDERER=0" \
+          grep -F -- "-DECH_HAS_DEFAULT_RENDERER=0" \
             "$RUNNER_TEMP/echeia-prefix/lib/pkgconfig/echeia.pc"
           test -f "$RUNNER_TEMP/echeia-prefix/include/echeia_all.h"
           test -f "$RUNNER_TEMP/echeia-prefix/share/man/man3/echeia.3"

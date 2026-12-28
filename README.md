@@ -4,7 +4,7 @@ Echeia is a small, portable C11 audio transport with replaceable renderers. It
 targets applications that generate audio on a producer thread or ahead of time
 and need deterministic, allocation-free rendering on an audio thread.
 
-**Current release: 2.0.1**
+**Current release: 3.0.0**
 
 ## Design
 
@@ -44,7 +44,7 @@ configured voice count, and the renderer's block size.
 Headers are independently includable in any order. `echeia.h` does not include
 the renderer, offline, or backend headers.
 
-`ECHEIA_HAS_DEFAULT_RENDERER` defaults to `1` in `echeia.h`. Builds that omit
+`ECH_HAS_DEFAULT_RENDERER` defaults to `1` in `echeia.h`. Builds that omit
 the default renderer define it to `0`.
 
 ## Build and install
@@ -130,7 +130,7 @@ Configured values must be in range (`sample_rate` 8000..192000,
 Renderer initialization or renderer-info validation failure is fatal to engine
 creation, including during `AUTO`, and returns `NULL`. A successful engine
 creation with `renderer == NULL` or `ech_create*()` requires the built-in
-default renderer; a build with `ECHEIA_HAS_DEFAULT_RENDERER=0` rejects those
+default renderer; a build with `ECH_HAS_DEFAULT_RENDERER=0` rejects those
 calls with `"default renderer not compiled into this build"`.
 
 `ech_capabilities_get()` returns metadata owned by the handle until destroy.

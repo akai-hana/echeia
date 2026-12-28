@@ -33,7 +33,7 @@ endforeach()
 set(_public_tokens "")
 foreach(_header ${_headers})
     file(READ "${_header}" _text)
-    string(REGEX MATCHALL "ech_[A-Za-z0-9_]+|ECH_[A-Za-z0-9_]+|ECHEIA_HAS_DEFAULT_RENDERER"
+    string(REGEX MATCHALL "ech_[A-Za-z0-9_]+|ECH_[A-Za-z0-9_]+"
         _matches "${_text}")
     list(APPEND _public_tokens ${_matches})
 endforeach()

@@ -19,14 +19,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ECH_VERSION_MAJOR 2
+#define ECH_VERSION_MAJOR 3
 #define ECH_VERSION_MINOR 0
-#define ECH_VERSION_PATCH 1
-#define ECH_VERSION_STRING "2.0.1"
+#define ECH_VERSION_PATCH 0
+#define ECH_VERSION_STRING "3.0.0"
 
 /* Build configuration: 1 when the built-in voice renderer is available. */
-#ifndef ECHEIA_HAS_DEFAULT_RENDERER
-#define ECHEIA_HAS_DEFAULT_RENDERER 1
+#ifndef ECH_HAS_DEFAULT_RENDERER
+#define ECH_HAS_DEFAULT_RENDERER 1
 #endif
 
 #define ECH_MIN_SAMPLE_RATE 8000u

@@ -69,7 +69,7 @@ pub const version_major: u32 = c.ECH_VERSION_MAJOR;
 pub const version_minor: u32 = c.ECH_VERSION_MINOR;
 pub const version_patch: u32 = c.ECH_VERSION_PATCH;
 pub const version_string: []const u8 = c.ECH_VERSION_STRING;
-pub const has_default_renderer: bool = c.ECHEIA_HAS_DEFAULT_RENDERER != 0;
+pub const has_default_renderer: bool = c.ECH_HAS_DEFAULT_RENDERER != 0;
 
 pub fn defaultConfig() Config {
     return c.ech_config_default();

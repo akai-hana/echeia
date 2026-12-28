@@ -72,7 +72,7 @@ endif()
 
 set(ECHEIA_PC_CFLAGS "")
 if(NOT ECHEIA_ENABLE_DEFAULT_RENDERER)
-    set(ECHEIA_PC_CFLAGS "-DECHEIA_HAS_DEFAULT_RENDERER=0")
+    set(ECHEIA_PC_CFLAGS "-DECH_HAS_DEFAULT_RENDERER=0")
 endif()
 
 set(ECHEIA_PC_REQUIRES_PRIVATE "")
@@ -185,9 +185,9 @@ target_include_directories(echeia PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 if(ECHEIA_ENABLE_DEFAULT_RENDERER)
-    target_compile_definitions(echeia PUBLIC ECHEIA_HAS_DEFAULT_RENDERER=1)
+    target_compile_definitions(echeia PUBLIC ECH_HAS_DEFAULT_RENDERER=1)
 else()
-    target_compile_definitions(echeia PUBLIC ECHEIA_HAS_DEFAULT_RENDERER=0)
+    target_compile_definitions(echeia PUBLIC ECH_HAS_DEFAULT_RENDERER=0)
 endif()
 if(MSVC)
     target_compile_options(echeia PRIVATE /W4)

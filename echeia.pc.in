@@ -5,7 +5,7 @@ libdir=@ECHEIA_PC_LIBDIR@
 includedir=@ECHEIA_PC_INCLUDEDIR@
 
 Name: echeia
-Description: Decoupled low-latency real-time audio engine for applications
+Description: Low-latency audio transport with replaceable renderers
 Version: @PROJECT_VERSION@
 Requires.private: @ECHEIA_PC_REQUIRES_PRIVATE_STRING@
 Libs: -L${libdir} -lecheia
