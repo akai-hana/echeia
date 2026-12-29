@@ -55,6 +55,36 @@ endfunction()
 _echeia_normalize_backend_state(ECHEIA_ENABLE_PIPEWIRE ECHEIA_PIPEWIRE_STATE)
 _echeia_normalize_backend_state(ECHEIA_ENABLE_ALSA ECHEIA_ALSA_STATE)
 
+function(_echeia_detect_linux_backend
+    option_var state_var module package label built_var)
+    if(${state_var} STREQUAL "OFF")
+        message(STATUS
+            "Echeia: ${label} backend disabled by ${option_var}=OFF")
+        return()
+    endif()
+    if(PkgConfig_FOUND)
+        pkg_check_modules(${module} QUIET IMPORTED_TARGET ${package})
+        if(${module}_FOUND)
+            set(${built_var} ON PARENT_SCOPE)
+            set(_requires "${ECHEIA_PC_REQUIRES_PRIVATE}")
+            list(APPEND _requires ${package})
+            set(ECHEIA_PC_REQUIRES_PRIVATE "${_requires}" PARENT_SCOPE)
+        elseif(${state_var} STREQUAL "ON")
+            message(FATAL_ERROR
+                "${option_var}=ON but ${package} was not found")
+        else()
+            message(STATUS
+                "Echeia: ${package} not found; ${label} backend disabled")
+        endif()
+    elseif(${state_var} STREQUAL "ON")
+        message(FATAL_ERROR
+            "${option_var}=ON but pkg-config was not found")
+    else()
+        message(STATUS
+            "Echeia: pkg-config not found; ${label} backend disabled")
+    endif()
+endfunction()
+
 set(ECHEIA_SOURCES
     src/echeia.c
     src/echeia_offline.c
@@ -107,49 +137,12 @@ else()
             find_package(PkgConfig QUIET)
         endif()
 
-        if(ECHEIA_PIPEWIRE_STATE STREQUAL "OFF")
-            message(STATUS "Echeia: PipeWire backend disabled by ECHEIA_ENABLE_PIPEWIRE=OFF")
-        else()
-            if(PkgConfig_FOUND)
-                pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
-                if(PIPEWIRE_FOUND)
-                    set(ECHEIA_BUILT_PIPEWIRE ON)
-                    list(APPEND ECHEIA_PC_REQUIRES_PRIVATE libpipewire-0.3)
-                elseif(ECHEIA_PIPEWIRE_STATE STREQUAL "ON")
-                    message(FATAL_ERROR
-                        "ECHEIA_ENABLE_PIPEWIRE=ON but libpipewire-0.3 was not found")
-                else()
-                    message(STATUS "Echeia: libpipewire-0.3 not found; PipeWire backend disabled")
-                endif()
-            elseif(ECHEIA_PIPEWIRE_STATE STREQUAL "ON")
-                message(FATAL_ERROR
-                    "ECHEIA_ENABLE_PIPEWIRE=ON but pkg-config was not found")
-            else()
-                message(STATUS "Echeia: pkg-config not found; PipeWire backend disabled")
-            endif()
-        endif()
-
-        if(ECHEIA_ALSA_STATE STREQUAL "OFF")
-            message(STATUS "Echeia: ALSA backend disabled by ECHEIA_ENABLE_ALSA=OFF")
-        else()
-            if(PkgConfig_FOUND)
-                pkg_check_modules(ALSA QUIET IMPORTED_TARGET alsa)
-                if(ALSA_FOUND)
-                    set(ECHEIA_BUILT_ALSA ON)
-                    list(APPEND ECHEIA_PC_REQUIRES_PRIVATE alsa)
-                elseif(ECHEIA_ALSA_STATE STREQUAL "ON")
-                    message(FATAL_ERROR
-                        "ECHEIA_ENABLE_ALSA=ON but alsa was not found")
-                else()
-                    message(STATUS "Echeia: alsa not found; ALSA backend disabled")
-                endif()
-            elseif(ECHEIA_ALSA_STATE STREQUAL "ON")
-                message(FATAL_ERROR
-                    "ECHEIA_ENABLE_ALSA=ON but pkg-config was not found")
-            else()
-                message(STATUS "Echeia: pkg-config not found; ALSA backend disabled")
-            endif()
-        endif()
+        _echeia_detect_linux_backend(
+            ECHEIA_ENABLE_PIPEWIRE ECHEIA_PIPEWIRE_STATE
+            PIPEWIRE libpipewire-0.3 PipeWire ECHEIA_BUILT_PIPEWIRE)
+        _echeia_detect_linux_backend(
+            ECHEIA_ENABLE_ALSA ECHEIA_ALSA_STATE
+            ALSA alsa ALSA ECHEIA_BUILT_ALSA)
 
         if(ECHEIA_BUILT_PIPEWIRE OR ECHEIA_BUILT_ALSA)
             string(PREPEND ECHEIA_CMAKE_DEPS "find_dependency(PkgConfig)\n")

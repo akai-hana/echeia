@@ -220,6 +220,7 @@ static int alsa_prepare(const ech_backend_config *config,
     atomic_init(&st->stop, 0);
     atomic_init(&st->failed, 0);
     atomic_init(&st->active, 0);
+    snd_pcm_hw_params_t *params = NULL;
 
     const char *device = config->device && config->device[0]
                              ? config->device
@@ -233,20 +234,16 @@ static int alsa_prepare(const ech_backend_config *config,
                      "alsa: cannot open playback device '%s': %s", device,
                      snd_strerror(rc));
         }
-        free(st);
-        return -1;
+        goto fail;
     }
 
-    snd_pcm_hw_params_t *params = NULL;
     rc = snd_pcm_hw_params_malloc(&params);
     if (rc < 0) {
         if (err && err_cap) {
             snprintf(err, err_cap, "alsa: hw params allocation failed: %s",
                      snd_strerror(rc));
         }
-        snd_pcm_close(st->pcm);
-        free(st);
-        return -1;
+        goto fail;
     }
 
     int dir = 0;
@@ -310,18 +307,16 @@ static int alsa_prepare(const ech_backend_config *config,
          actual_period > (snd_pcm_uframes_t)(SIZE_MAX / (2u * sizeof(float))))) {
         rc = -EINVAL;
     }
-    snd_pcm_hw_params_free(params);
-
     if (rc < 0) {
         if (err && err_cap) {
             snprintf(err, err_cap,
                      "alsa: cannot configure stereo F32LE stream: %s",
                      snd_strerror(rc));
         }
-        snd_pcm_close(st->pcm);
-        free(st);
-        return -1;
+        goto fail;
     }
+    snd_pcm_hw_params_free(params);
+    params = NULL;
 
     rc = snd_pcm_prepare(st->pcm);
     if (rc < 0) {
@@ -329,9 +324,7 @@ static int alsa_prepare(const ech_backend_config *config,
             snprintf(err, err_cap, "alsa: cannot prepare stream: %s",
                      snd_strerror(rc));
         }
-        snd_pcm_close(st->pcm);
-        free(st);
-        return -1;
+        goto fail;
     }
 
     st->rate = actual_rate;
@@ -340,9 +333,7 @@ static int alsa_prepare(const ech_backend_config *config,
         (float *)calloc((size_t)actual_period * 2u, sizeof(float));
     if (!st->period_buffer) {
         if (err && err_cap) snprintf(err, err_cap, "alsa: out of memory");
-        snd_pcm_close(st->pcm);
-        free(st);
-        return -1;
+        goto fail;
     }
 
     if (pipe(st->wake_pipe) != 0) {
@@ -350,10 +341,7 @@ static int alsa_prepare(const ech_backend_config *config,
             snprintf(err, err_cap, "alsa: cannot create wake pipe: %s",
                      strerror(errno));
         }
-        snd_pcm_close(st->pcm);
-        free(st->period_buffer);
-        free(st);
-        return -1;
+        goto fail;
     }
     int pipe_ok = 1;
     for (int i = 0; i < 2; ++i) {
@@ -368,17 +356,24 @@ static int alsa_prepare(const ech_backend_config *config,
             snprintf(err, err_cap, "alsa: cannot configure wake pipe: %s",
                      strerror(errno));
         }
-        alsa_close_wake(st);
-        snd_pcm_close(st->pcm);
-        free(st->period_buffer);
-        free(st);
-        return -1;
+        goto fail;
     }
 
     caps->sample_rate = actual_rate;
     caps->buffer_frames = (uint32_t)actual_period;
     *state_out = st;
     return 0;
+
+fail:
+    if (params) snd_pcm_hw_params_free(params);
+    alsa_close_wake(st);
+    if (st->pcm) {
+        snd_pcm_close(st->pcm);
+        st->pcm = NULL;
+    }
+    free(st->period_buffer);
+    free(st);
+    return -1;
 }
 
 static int alsa_activate(void *state, char *err, size_t err_cap) {
@@ -429,16 +424,9 @@ static void alsa_stop(void *state) {
 static void alsa_destroy(void *state) {
     ech_alsa_state *st = (ech_alsa_state *)state;
     if (!st) return;
-    atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
-    atomic_store_explicit(&st->stop, 1, memory_order_release);
-    alsa_signal_wake(st);
-    if (st->thread_started) {
-        pthread_join(st->thread, NULL);
-        st->thread_started = 0;
-    }
+    alsa_stop(st);
     alsa_close_wake(st);
     if (st->pcm) {
-        snd_pcm_drop(st->pcm);
         snd_pcm_close(st->pcm);
         st->pcm = NULL;
     }
@@ -447,11 +435,11 @@ static void alsa_destroy(void *state) {
 }
 
 static const ech_backend_ops ech_alsa_ops = {
-    "alsa",
-    alsa_prepare,
-    alsa_activate,
-    alsa_stop,
-    alsa_destroy,
+    .name = "alsa",
+    .prepare = alsa_prepare,
+    .activate = alsa_activate,
+    .stop = alsa_stop,
+    .destroy = alsa_destroy,
 };
 
 const ech_backend_ops *ech_alsa_backend_factory(void) {

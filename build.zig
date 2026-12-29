@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 const std = @import("std");
 
-const c_flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Wpedantic" };
+const warning_flags = [_][]const u8{ "-std=c11", "-Wall", "-Wextra", "-Wpedantic" };
+const warning_flags_pic = warning_flags ++ [_][]const u8{"-fPIC"};
 const base_sources = &.{
     "src/echeia.c",
     "src/echeia_offline.c",
@@ -15,15 +16,24 @@ const default_renderer_sources = &.{
     "src/echeia_default.c",
 };
 
-fn addSources(
-    module: *std.Build.Module,
-    files: []const []const u8,
-    flags: []const []const u8,
-) void {
-    module.addCSourceFiles(.{ .files = files, .flags = flags });
+fn headerVersionNumber(comptime header: []const u8, comptime define: []const u8) u32 {
+    @setEvalBranchQuota(10000);
+    const pos = std.mem.indexOf(u8, header, define) orelse
+        @compileError("missing " ++ define ++ " in include/echeia.h");
+    const rest = header[pos + define.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    const value = std.mem.trim(u8, rest[0..end], " \t\r");
+    return std.fmt.parseInt(u32, value, 10) catch
+        @compileError("invalid " ++ define ++ " in include/echeia.h");
 }
 
-const version = "3.0.0";
+const version = blk: {
+    const header = @embedFile("include/echeia.h");
+    const major = headerVersionNumber(header, "#define ECH_VERSION_MAJOR");
+    const minor = headerVersionNumber(header, "#define ECH_VERSION_MINOR");
+    const patch = headerVersionNumber(header, "#define ECH_VERSION_PATCH");
+    break :blk std.fmt.comptimePrint("{d}.{d}.{d}", .{ major, minor, patch });
+};
 
 fn installPackagingFiles(
     b: *std.Build,
@@ -300,11 +310,13 @@ pub fn build(b: *std.Build) void {
     });
     lib_mod.addIncludePath(b.path("include"));
     const lib_c_flags: []const []const u8 = if (target.result.os.tag == .windows)
-        c_flags
+        &warning_flags
     else
-        &.{ "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-fPIC" };
-    addSources(lib_mod, base_sources, lib_c_flags);
-    if (default_renderer) addSources(lib_mod, default_renderer_sources, lib_c_flags);
+        &warning_flags_pic;
+    lib_mod.addCSourceFiles(.{ .files = base_sources, .flags = lib_c_flags });
+    if (default_renderer) {
+        lib_mod.addCSourceFiles(.{ .files = default_renderer_sources, .flags = lib_c_flags });
+    }
     addBuildMacros(lib_mod, default_renderer);
     addPlatformMacros(target, lib_mod, backend_options);
     addPlatformLinks(target, lib_mod, backend_options);
@@ -363,7 +375,7 @@ pub fn build(b: *std.Build) void {
     c_tests.root_module.addIncludePath(b.path("src"));
     c_tests.root_module.addCSourceFile(.{
         .file = b.path("tests/test_echeia.c"),
-        .flags = c_flags,
+        .flags = &warning_flags,
     });
     addBuildMacros(c_tests.root_module, default_renderer);
     addPlatformMacros(target, c_tests.root_module, backend_options);

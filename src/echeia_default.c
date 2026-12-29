@@ -19,13 +19,6 @@ static uint32_t stop_fade_frames_for(uint32_t sample_rate) {
     return (uint32_t)frames;
 }
 
-static float smooth_frames_for(uint32_t sample_rate) {
-    const double frames =
-        (double)sample_rate * ECH_CONTROL_SMOOTH_SECONDS;
-    if (frames < 1.0) return 1.0f;
-    return (float)frames;
-}
-
 static void handle_play(ech_default_state *st,
                         const ech_render_play_event *play, uint64_t voice_id,
                         uint64_t timestamp_ns, uint32_t frames,
@@ -47,15 +40,8 @@ static void handle_play(ech_default_state *st,
     slot->loop_start = slot->looped ? slot->pcm.loop_start : 0u;
     slot->loop_end = slot->looped ? slot->pcm.loop_end : 0u;
     slot->cursor = 0.0;
-    slot->gain_current = play->gain;
-    slot->gain_target = play->gain;
-    slot->gain_step = 0.0f;
-    slot->pitch_current = play->pitch;
-    slot->pitch_target = play->pitch;
-    slot->pitch_step = 0.0f;
-    slot->step_src = (float)(((double)slot->pcm.sample_rate /
-                              (double)st->sample_rate) *
-                             (double)slot->pitch_current);
+    ech_ramp_reset(&slot->gain, play->gain);
+    ech_ramp_reset(&slot->pitch, play->pitch);
     slot->spatial = (uint32_t)play->spatial;
     slot->position = play->position;
     slot->min_distance = play->min_distance;
@@ -112,28 +98,18 @@ static void handle_stop_all(ech_default_state *st) {
 
 static void handle_update(ech_default_state *st, uint64_t voice_id,
                           const ech_voice_update *update) {
-    const float frames = smooth_frames_for(st->sample_rate);
+    const float frames = ech_smooth_frames_for_rate(st->sample_rate);
     for (uint32_t i = 0; i < st->voice_count; ++i) {
         ech_voice_slot *slot = &st->voices[i];
         if (slot->state == ECH_VOICE_FREE || slot->id != voice_id) continue;
         if (update->flags & ECH_UPDATE_POSITION) {
             slot->position = update->position;
         }
-        if (update->flags & ECH_UPDATE_GAIN &&
-            update->gain != slot->gain_target) {
-            slot->gain_target = update->gain;
-            slot->gain_step =
-                (float)(((double)slot->gain_target -
-                         (double)slot->gain_current) /
-                        (double)frames);
+        if (update->flags & ECH_UPDATE_GAIN) {
+            ech_ramp_retarget(&slot->gain, update->gain, frames);
         }
-        if (update->flags & ECH_UPDATE_PITCH &&
-            update->pitch != slot->pitch_target) {
-            slot->pitch_target = update->pitch;
-            slot->pitch_step =
-                (float)(((double)slot->pitch_target -
-                         (double)slot->pitch_current) /
-                        (double)frames);
+        if (update->flags & ECH_UPDATE_PITCH) {
+            ech_ramp_retarget(&slot->pitch, update->pitch, frames);
         }
         return;
     }
@@ -201,7 +177,6 @@ static int default_renderer_init(void **state_ptr, const ech_renderer_init *cfg,
 
     ech_default_state *st = (ech_default_state *)memory;
     st->sample_rate = cfg->sample_rate;
-    st->max_voices = cfg->max_voices;
     st->voice_count = cfg->max_voices;
     st->start_order = 0;
     st->voices = (ech_voice_slot *)((unsigned char *)memory + state_size);
@@ -311,13 +286,13 @@ static void default_renderer_stats(void *state, ech_renderer_stats *out) {
 }
 
 static const ech_renderer ech_default_renderer = {
-    ECH_RENDERER_ABI_VERSION,
-    "default",
-    NULL,
-    default_renderer_init,
-    default_renderer_process,
-    default_renderer_shutdown,
-    default_renderer_stats,
+    .abi_version = ECH_RENDERER_ABI_VERSION,
+    .name = "default",
+    .state = NULL,
+    .init = default_renderer_init,
+    .process = default_renderer_process,
+    .shutdown = default_renderer_shutdown,
+    .stats = default_renderer_stats,
 };
 
 const ech_renderer *ech_default_renderer_descriptor(void) {

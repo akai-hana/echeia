@@ -7,21 +7,26 @@
 #include "echeia_offline.h"
 #include "echeia_internal.h"
 
-#include <stdlib.h>
+#include <stdio.h>
+
+/* Offline state has no resources; a static sentinel satisfies the backend
+ * seam's non-NULL state contract without allocating. */
+static char ech_offline_state_sentinel;
 
 static int offline_prepare(const ech_backend_config *config,
                            const ech_backend_host *host,
                            ech_backend_caps *caps, void **state_out,
                            char *err, size_t err_cap) {
     (void)host;
-    (void)err;
-    (void)err_cap;
-    if (!config || !caps || !state_out) return -1;
-    void *memory = calloc(1, 1);
-    if (!memory) return -1;
+    if (!config || !caps || !state_out) {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "offline: invalid prepare arguments");
+        }
+        return -1;
+    }
     caps->sample_rate = config->sample_rate;
     caps->buffer_frames = config->buffer_frames;
-    *state_out = memory;
+    *state_out = &ech_offline_state_sentinel;
     return 0;
 }
 
@@ -33,14 +38,14 @@ static int offline_activate(void *state, char *err, size_t err_cap) {
 }
 
 static void offline_stop(void *state) { (void)state; }
-static void offline_destroy(void *state) { free(state); }
+static void offline_destroy(void *state) { (void)state; }
 
 static const ech_backend_ops ech_offline_ops = {
-    "offline",
-    offline_prepare,
-    offline_activate,
-    offline_stop,
-    offline_destroy,
+    .name = "offline",
+    .prepare = offline_prepare,
+    .activate = offline_activate,
+    .stop = offline_stop,
+    .destroy = offline_destroy,
 };
 
 const ech_backend_ops *ech_offline_backend_factory(void) {

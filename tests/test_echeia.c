@@ -1,5 +1,19 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* Echeia C tests: primitives, offline render, timing, DSP, and lifecycle. */
+/* Echeia C tests: primitives, offline render, timing, DSP, and lifecycle.
+ *
+ * Sections (kept in one translation unit for simple build/link wrapping):
+ *   1. Time helpers
+ *   2. Ring and triple buffer
+ *   3. Voice table stealing
+ *   4. Config, lifecycle, getters
+ *   5. Offline render timing and command flow
+ *   6. Mixer: resampling, loops, gain, updates
+ *   7. Mixer: distance, spatialization, listener, stereo
+ *   8. Denormals, NaN, master limiter, allocation discipline
+ *   9. Bounded command draining, zero-frame renders, fixed-time smoothing
+ *  10. Replaceable renderer contract
+ *  11. Creation outcome matrix, capabilities, backend registry
+ */
 #if !defined(_WIN32)
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -1039,7 +1053,7 @@ static void test_gain_smoothing_updates_and_stop(void) {
     CHECK_NEAR(out[63 * 2], 1.0f - 0.75f * 64.0f / 240.0f, 1e-4);
     CHECK(ech_offline_render(e, out, 176, 1500000) == ECH_OK);
     CHECK_NEAR(out[175 * 2], 0.25f, 1e-5);
-    CHECK(default_state_of(e)->voices[0].gain_step == 0.0f);
+    CHECK(default_state_of(e)->voices[0].gain.step == 0.0f);
     CHECK(ech_offline_render(e, out, 64, 2000000) == ECH_OK);
     CHECK_NEAR(out[63 * 2], 0.25f, 1e-5);
 
@@ -1069,11 +1083,11 @@ static void test_gain_smoothing_updates_and_stop(void) {
     CHECK_NEAR(out[0], 0.0f, 1e-6);
     CHECK(out[1 * 2] < 0.01f);
     CHECK_NEAR(out[2 * 2], 0.5f, 0.02);
-    CHECK(default_state_of(e)->voices[0].pitch_current > 1.0f &&
-          default_state_of(e)->voices[0].pitch_current < 2.0f);
+    CHECK(default_state_of(e)->voices[0].pitch.current > 1.0f &&
+          default_state_of(e)->voices[0].pitch.current < 2.0f);
     CHECK(ech_offline_render(e, out, 236, 200000) == ECH_OK);
-    CHECK_NEAR(default_state_of(e)->voices[0].pitch_current, 2.0f, 1e-5);
-    CHECK(default_state_of(e)->voices[0].pitch_step == 0.0f);
+    CHECK_NEAR(default_state_of(e)->voices[0].pitch.current, 2.0f, 1e-5);
+    CHECK(default_state_of(e)->voices[0].pitch.step == 0.0f);
 
     /* Stop fade reaches silence and frees the slot. */
     CHECK(ech_stop(e, v2) == ECH_OK);
@@ -2907,35 +2921,56 @@ static void test_renderer_preferred_block_chunking(void) {
 }
 
 int main(void) {
+    /* 1. Time helpers */
     test_time_math();
+
+    /* 2. Ring and triple buffer */
     test_event_ring_basic();
     test_event_ring_concurrent();
     test_listener_triple_basic();
     test_listener_triple_concurrent();
     test_listener_sanitize_basis();
+
 #if TEST_HAVE_DEFAULT_RENDERER
+    /* 3. Voice table stealing */
     test_voice_table_stealing();
+
+    /* 4. Config, lifecycle, getters */
     test_lifecycle_and_config();
+
+    /* 5. Offline render timing and command flow */
     test_offline_timing();
     test_offline_commands_and_stealing();
+
+    /* 6. Mixer: resampling, loops, gain, updates */
     test_mixer_resampling_and_loops();
     test_gain_smoothing_updates_and_stop();
+
+    /* 7. Mixer: distance, spatialization, listener, stereo */
     test_distance_and_spatialization();
     test_binaural_and_listener();
     test_elevation_and_stereo();
     test_position_update_smoothing();
+
+    /* 8. Denormals, NaN, master limiter, allocation discipline */
     test_denormal_and_limiter();
     test_offline_zero_allocation();
+
+    /* 9. Bounded command draining, zero-frame renders, fixed-time smoothing */
     test_bounded_drain_and_zero_frame();
     test_fixed_time_block_invariance();
     test_listener_stored_sanitized();
-    test_error_publication_thread();
     test_master_sanitize_and_process();
+    test_error_publication_thread();
 #endif
+
+    /* 10. Replaceable renderer contract */
     test_renderer_events_chunking_and_zero_drain();
     test_renderer_without_pcm_capability();
     test_renderer_init_and_process_failures();
     test_synthetic_8khz_engine();
+
+    /* 11. Creation outcome matrix, capabilities, backend registry */
     test_creation_outcomes_and_capabilities();
     test_backend_registry_and_mock_lifecycle();
     test_renderer_info_validation_stats_and_state();

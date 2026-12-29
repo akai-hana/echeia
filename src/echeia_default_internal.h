@@ -17,6 +17,66 @@ typedef enum ech_voice_state {
     ECH_VOICE_STOPPING = 3
 } ech_voice_state;
 
+typedef enum ech_spatial_control {
+    ECH_SPATIAL_ATT = 0,
+    ECH_SPATIAL_GAIN_L,
+    ECH_SPATIAL_GAIN_R,
+    ECH_SPATIAL_LP_L,
+    ECH_SPATIAL_LP_R,
+    ECH_SPATIAL_DELAY_L,
+    ECH_SPATIAL_DELAY_R,
+    ECH_SPATIAL_HIGH_GAIN,
+    ECH_SPATIAL_CONTROL_COUNT
+} ech_spatial_control;
+
+typedef struct ech_ramp {
+    float current;
+    float step;
+    float target;
+} ech_ramp;
+
+static inline float ech_smooth_frames_for_rate(uint32_t sample_rate) {
+    const double frames = ECH_CONTROL_SMOOTH_SECONDS * (double)sample_rate;
+    return frames < 1.0 ? 1.0f : (float)frames;
+}
+
+static inline void ech_ramp_reset(ech_ramp *ramp, float value) {
+    ramp->current = value;
+    ramp->step = 0.0f;
+    ramp->target = value;
+}
+
+/* Retarget a linear control only when the requested target actually changes.
+ * The step spans a fixed duration independent of the render block size. */
+static inline void ech_ramp_retarget(ech_ramp *ramp, float new_target,
+                                     float frames) {
+    if (new_target == ramp->target) return;
+    ramp->target = new_target;
+    const float delta =
+        (float)(((double)new_target - (double)ramp->current) / (double)frames);
+    if (delta == 0.0f) {
+        ramp->current = new_target;
+        ramp->step = 0.0f;
+    } else {
+        ramp->step = delta;
+    }
+}
+
+static inline void ech_ramp_advance(ech_ramp *ramp) {
+    if (ramp->step == 0.0f) {
+        ramp->current = ramp->target;
+        return;
+    }
+    const float next = ramp->current + ramp->step;
+    if ((ramp->step > 0.0f && next >= ramp->target) ||
+        (ramp->step < 0.0f && next <= ramp->target)) {
+        ramp->current = ramp->target;
+        ramp->step = 0.0f;
+    } else {
+        ramp->current = next;
+    }
+}
+
 typedef struct ech_voice_slot {
     ech_voice_state state;
     uint64_t id;
@@ -28,17 +88,12 @@ typedef struct ech_voice_slot {
     uint32_t loop_end;
     uint8_t looped;
     double cursor;
-    float pitch_current;
-    float pitch_target;
-    float pitch_step;
-    float step_src;
+    ech_ramp pitch;
 
     uint64_t pending_trigger_ns;
     uint32_t start_frame;
 
-    float gain_current;
-    float gain_target;
-    float gain_step;
+    ech_ramp gain;
 
     uint32_t stop_remaining;
     uint32_t stop_total;
@@ -49,14 +104,7 @@ typedef struct ech_voice_slot {
     float max_distance;
 
     int spatial_initialized;
-    float ctl_att, ctl_att_step, ctl_att_target;
-    float ctl_gain_l, ctl_gain_l_step, ctl_gain_l_target;
-    float ctl_gain_r, ctl_gain_r_step, ctl_gain_r_target;
-    float ctl_lp_l, ctl_lp_l_step, ctl_lp_l_target;
-    float ctl_lp_r, ctl_lp_r_step, ctl_lp_r_target;
-    float ctl_delay_l, ctl_delay_l_step, ctl_delay_l_target;
-    float ctl_delay_r, ctl_delay_r_step, ctl_delay_r_target;
-    float ctl_high_gain, ctl_high_gain_step, ctl_high_gain_target;
+    ech_ramp spatial_ctl[ECH_SPATIAL_CONTROL_COUNT];
 
     float itd_line[ECH_ITD_DELAY_FRAMES];
     uint32_t itd_write;
@@ -67,7 +115,6 @@ typedef struct ech_voice_slot {
 
 typedef struct ech_default_state {
     uint32_t sample_rate;
-    uint32_t max_voices;
     uint32_t voice_count;
     uint64_t start_order;
     ech_voice_slot *voices;

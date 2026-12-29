@@ -21,8 +21,8 @@ fn makeOffline(comptime max_voices: u32) !*echeia.Engine {
 test "version constants and defaults mirror echeia.h" {
     try std.testing.expectEqual(@as(u32, 3), echeia.version_major);
     try std.testing.expectEqual(@as(u32, 0), echeia.version_minor);
-    try std.testing.expectEqual(@as(u32, 0), echeia.version_patch);
-    try std.testing.expectEqualStrings("3.0.0", echeia.version_string);
+    try std.testing.expectEqual(@as(u32, 1), echeia.version_patch);
+    try std.testing.expectEqualStrings("3.0.1", echeia.version_string);
     try std.testing.expectEqual(build_options.has_default_renderer, echeia.has_default_renderer);
 
     try std.testing.expectEqual(@as(echeia.Backend, 0), echeia.backend_none);

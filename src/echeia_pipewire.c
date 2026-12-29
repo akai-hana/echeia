@@ -434,33 +434,25 @@ static int pw_prepare(const ech_backend_config *config,
     result = 0;
 
 done:
+    pw_thread_loop_unlock(st->loop);
     if (result != 0) {
         const char *message = st->error[0]
                                   ? st->error
                                   : "pipewire: initialization failed";
         if (err && err_cap) snprintf(err, err_cap, "%s", message);
-        if (st->stream) {
-            pw_stream_disconnect(st->stream);
-            pw_stream_destroy(st->stream);
-            st->stream = NULL;
-        }
-        if (st->core) {
-            pw_core_disconnect(st->core);
-            st->core = NULL;
-        }
-        pw_thread_loop_unlock(st->loop);
-        pw_thread_loop_stop(st->loop);
+        pw_release_stream(st);
         if (st->context) {
             pw_context_destroy(st->context);
             st->context = NULL;
         }
-        pw_thread_loop_destroy(st->loop);
-        st->loop = NULL;
+        if (st->loop) {
+            pw_thread_loop_destroy(st->loop);
+            st->loop = NULL;
+        }
         ech_pw_global_release();
         free(st);
         return -1;
     }
-    pw_thread_loop_unlock(st->loop);
     caps->sample_rate = st->rate;
     caps->buffer_frames = st->frames;
     *state_out = st;
@@ -492,9 +484,7 @@ static void pw_stop(void *state) {
 static void pw_destroy(void *state) {
     ech_pipewire_state *st = (ech_pipewire_state *)state;
     if (!st) return;
-    atomic_store_explicit(&st->stopping, 1, memory_order_release);
-    atomic_store_explicit(&st->active, 0, memory_order_seq_cst);
-    pw_release_stream(st);
+    pw_stop(st);
     if (st->context) {
         pw_context_destroy(st->context);
         st->context = NULL;
@@ -508,11 +498,11 @@ static void pw_destroy(void *state) {
 }
 
 static const ech_backend_ops ech_pipewire_ops = {
-    "pipewire",
-    pw_prepare,
-    pw_activate,
-    pw_stop,
-    pw_destroy,
+    .name = "pipewire",
+    .prepare = pw_prepare,
+    .activate = pw_activate,
+    .stop = pw_stop,
+    .destroy = pw_destroy,
 };
 
 const ech_backend_ops *ech_pipewire_backend_factory(void) {

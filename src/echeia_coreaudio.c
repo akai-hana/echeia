@@ -87,6 +87,7 @@ static inline uint32_t ca_reported_bytes(uint32_t frames,
     return frames * bytes_per_frame;
 }
 
+/* Kept local to the backend seam rather than sharing core internals. */
 static inline uint64_t ca_frame_offset_ns(uint32_t frame_offset,
                                           uint32_t sample_rate) {
     if (sample_rate == 0) return 0;
@@ -112,6 +113,96 @@ typedef struct ech_coreaudio_state {
     AudioObjectPropertyAddress device_address;
 } ech_coreaudio_state;
 
+static uint64_t ca_base_anchor_ns(const ech_coreaudio_state *st,
+                                  const AudioTimeStamp *timestamp) {
+    if (timestamp &&
+        (timestamp->mFlags & kAudioTimeStampHostTimeValid) &&
+        st->timebase_denom != 0) {
+        return (uint64_t)(((__uint128_t)timestamp->mHostTime *
+                           (__uint128_t)st->timebase_numer) /
+                          (__uint128_t)st->timebase_denom);
+    }
+    return ech_now_ns();
+}
+
+static int ca_bind_output_buffers(AudioBufferList *ioData, int layout,
+                                  AudioBuffer **interleaved,
+                                  AudioBuffer **left, AudioBuffer **right,
+                                  UInt32 *cap_left, UInt32 *cap_right) {
+    if (layout == ECH_CA_LAYOUT_INTERLEAVED) {
+        *interleaved = &ioData->mBuffers[0];
+        if (!(*interleaved)->mData || (*interleaved)->mDataByteSize < 8u) {
+            if ((*interleaved)->mData) {
+                (*interleaved)->mDataByteSize = 0;
+            }
+            return 0;
+        }
+        *cap_left = (*interleaved)->mDataByteSize / 8u;
+        return 1;
+    }
+    *left = &ioData->mBuffers[0];
+    *right = &ioData->mBuffers[1];
+    if ((*left)->mData) *cap_left = (*left)->mDataByteSize / 4u;
+    if ((*right)->mData) *cap_right = (*right)->mDataByteSize / 4u;
+    return 1;
+}
+
+static void ca_render_chunk(ech_coreaudio_state *st, int layout,
+                            UInt32 offset, uint64_t anchor,
+                            UInt32 chunk, AudioBuffer *interleaved,
+                            AudioBuffer *left, AudioBuffer *right,
+                            UInt32 cap_left, UInt32 cap_right) {
+    (void)st->host.render(st->host.context, st->scratch, chunk, anchor);
+    if (layout == ECH_CA_LAYOUT_INTERLEAVED) {
+        (void)ca_copy_interleaved(st->scratch, chunk,
+                                  (float *)interleaved->mData, offset,
+                                  cap_left);
+    } else if (layout == ECH_CA_LAYOUT_PLANAR) {
+        if (left->mData) {
+            ca_copy_channel(st->scratch, chunk, (float *)left->mData,
+                            0, offset, cap_left);
+        }
+        if (right->mData) {
+            ca_copy_channel(st->scratch, chunk, (float *)right->mData,
+                            1, offset, cap_right);
+        }
+    }
+}
+
+static void ca_report_output_buffers(AudioBufferList *ioData, int layout,
+                                     UInt32 frames, AudioBuffer *interleaved,
+                                     AudioBuffer *left, AudioBuffer *right,
+                                     UInt32 cap_left, UInt32 cap_right) {
+    if (layout == ECH_CA_LAYOUT_INTERLEAVED) {
+        const UInt32 cap = interleaved->mDataByteSize / 8u;
+        const UInt32 written = frames < cap ? frames : cap;
+        interleaved->mDataByteSize = ca_reported_bytes(written, 8u);
+        return;
+    }
+    if (layout != ECH_CA_LAYOUT_PLANAR) return;
+
+    const UInt32 written_l =
+        left->mData ? (frames < cap_left ? frames : cap_left) : 0;
+    const UInt32 written_r =
+        right->mData ? (frames < cap_right ? frames : cap_right) : 0;
+    left->mDataByteSize = left->mData ? ca_reported_bytes(written_l, 4u) : 0;
+    right->mDataByteSize =
+        right->mData ? ca_reported_bytes(written_r, 4u) : 0;
+    for (UInt32 ch = 2; ch < ioData->mNumberBuffers; ++ch) {
+        AudioBuffer *extra = &ioData->mBuffers[ch];
+        if (!extra->mData) {
+            extra->mDataByteSize = 0;
+            continue;
+        }
+        const UInt32 cap_extra = extra->mDataByteSize / 4u;
+        const UInt32 written = frames < cap_extra ? frames : cap_extra;
+        if (written > 0) {
+            ca_zero_channel((float *)extra->mData, written, 0, cap_extra);
+        }
+        extra->mDataByteSize = ca_reported_bytes(written, 4u);
+    }
+}
+
 static OSStatus ca_render_callback(void *inRefCon,
                                    AudioUnitRenderActionFlags *ioActionFlags,
                                    const AudioTimeStamp *inTimeStamp,
@@ -134,29 +225,12 @@ static OSStatus ca_render_callback(void *inRefCon,
     AudioBuffer *interleaved = NULL;
     AudioBuffer *left = NULL;
     AudioBuffer *right = NULL;
-
-    if (layout == ECH_CA_LAYOUT_INTERLEAVED) {
-        interleaved = &ioData->mBuffers[0];
-        if (!interleaved->mData || interleaved->mDataByteSize < 8u) {
-            if (interleaved->mData) interleaved->mDataByteSize = 0;
-            return noErr;
-        }
-        cap_left = interleaved->mDataByteSize / 8u;
-    } else {
-        left = &ioData->mBuffers[0];
-        right = &ioData->mBuffers[1];
-        if (left->mData) cap_left = left->mDataByteSize / 4u;
-        if (right->mData) cap_right = right->mDataByteSize / 4u;
+    if (!ca_bind_output_buffers(ioData, layout, &interleaved, &left,
+                                &right, &cap_left, &cap_right)) {
+        return noErr;
     }
 
-    uint64_t base_anchor = ech_now_ns();
-    if (inTimeStamp &&
-        (inTimeStamp->mFlags & kAudioTimeStampHostTimeValid) &&
-        st->timebase_denom != 0) {
-        base_anchor = (uint64_t)(((__uint128_t)inTimeStamp->mHostTime *
-                                 (__uint128_t)st->timebase_numer) /
-                                (__uint128_t)st->timebase_denom);
-    }
+    const uint64_t base_anchor = ca_base_anchor_ns(st, inTimeStamp);
     const uint32_t rate = st->sample_rate;
 
     UInt32 remaining = inNumberFrames;
@@ -168,60 +242,14 @@ static OSStatus ca_render_callback(void *inRefCon,
 
         const uint64_t anchor =
             base_anchor + ca_frame_offset_ns(offset, rate);
-        (void)st->host.render(st->host.context, st->scratch, chunk, anchor);
-
-        if (layout == ECH_CA_LAYOUT_INTERLEAVED) {
-            (void)ca_copy_interleaved(st->scratch, chunk,
-                                      (float *)interleaved->mData, offset,
-                                      cap_left);
-        } else if (layout == ECH_CA_LAYOUT_PLANAR) {
-            if (left->mData) {
-                ca_copy_channel(st->scratch, chunk, (float *)left->mData,
-                                0, offset, cap_left);
-            }
-            if (right->mData) {
-                ca_copy_channel(st->scratch, chunk, (float *)right->mData,
-                                1, offset, cap_right);
-            }
-        }
-
+        ca_render_chunk(st, layout, offset, anchor, chunk, interleaved,
+                        left, right, cap_left, cap_right);
         offset += chunk;
         remaining -= chunk;
     }
 
-    if (layout == ECH_CA_LAYOUT_INTERLEAVED) {
-        UInt32 cap = interleaved->mDataByteSize / 8u;
-        UInt32 written = inNumberFrames < cap ? inNumberFrames : cap;
-        interleaved->mDataByteSize = ca_reported_bytes(written, 8u);
-    } else if (layout == ECH_CA_LAYOUT_PLANAR) {
-        UInt32 written_l = left->mData
-                               ? (inNumberFrames < cap_left ? inNumberFrames
-                                                            : cap_left)
-                               : 0;
-        UInt32 written_r = right->mData
-                               ? (inNumberFrames < cap_right ? inNumberFrames
-                                                             : cap_right)
-                               : 0;
-        left->mDataByteSize =
-            left->mData ? ca_reported_bytes(written_l, 4u) : 0;
-        right->mDataByteSize =
-            right->mData ? ca_reported_bytes(written_r, 4u) : 0;
-        for (UInt32 ch = 2; ch < ioData->mNumberBuffers; ++ch) {
-            AudioBuffer *extra = &ioData->mBuffers[ch];
-            if (!extra->mData) {
-                extra->mDataByteSize = 0;
-                continue;
-            }
-            const UInt32 cap_extra = extra->mDataByteSize / 4u;
-            const UInt32 written =
-                inNumberFrames < cap_extra ? inNumberFrames : cap_extra;
-            if (written > 0) {
-                ca_zero_channel((float *)extra->mData, written, 0,
-                                cap_extra);
-            }
-            extra->mDataByteSize = ca_reported_bytes(written, 4u);
-        }
-    }
+    ca_report_output_buffers(ioData, layout, inNumberFrames, interleaved,
+                             left, right, cap_left, cap_right);
     return noErr;
 }
 
@@ -247,6 +275,26 @@ static void ca_error(char *err, size_t err_cap, const char *what,
              (int)status);
 }
 
+static void ca_release(ech_coreaudio_state *st) {
+    if (!st) return;
+    if (st->device_listener_installed) {
+        (void)AudioObjectRemovePropertyListener(
+            kAudioObjectSystemObject, &st->device_address,
+            ca_default_device_changed, st);
+        st->device_listener_installed = 0;
+    }
+    if (st->unit) {
+        if (st->unit_initialized) {
+            AudioUnitUninitialize(st->unit);
+            st->unit_initialized = 0;
+        }
+        AudioComponentInstanceDispose(st->unit);
+        st->unit = NULL;
+    }
+    free(st->scratch);
+    free(st);
+}
+
 static int ca_prepare(const ech_backend_config *config,
                       const ech_backend_host *host, ech_backend_caps *caps,
                       void **state_out, char *err, size_t err_cap) {
@@ -259,12 +307,13 @@ static int ca_prepare(const ech_backend_config *config,
     st->host = *host;
     st->sample_rate = config->sample_rate;
     st->scratch_frames = 8192;
+    atomic_init(&st->running, 0);
+
     st->scratch = (float *)calloc((size_t)st->scratch_frames * 2u,
                                   sizeof(float));
     if (!st->scratch) {
         if (err && err_cap) snprintf(err, err_cap, "coreaudio: out of memory");
-        free(st);
-        return -1;
+        goto fail;
     }
 
     mach_timebase_info_data_t timebase;
@@ -272,13 +321,10 @@ static int ca_prepare(const ech_backend_config *config,
         if (err && err_cap) {
             snprintf(err, err_cap, "coreaudio: mach_timebase_info failed");
         }
-        free(st->scratch);
-        free(st);
-        return -1;
+        goto fail;
     }
     st->timebase_numer = timebase.numer;
     st->timebase_denom = timebase.denom;
-    atomic_init(&st->running, 0);
 
     const int explicit_device = config->device && config->device[0];
 
@@ -295,21 +341,16 @@ static int ca_prepare(const ech_backend_config *config,
             snprintf(err, err_cap,
                      "coreaudio: default output AudioUnit not found");
         }
-        free(st->scratch);
-        free(st);
-        return -1;
+        goto fail;
     }
 
     OSStatus status = AudioComponentInstanceNew(component, &st->unit);
     if (status != noErr || !st->unit) {
         ca_error(err, err_cap, "AudioComponentInstanceNew",
                  status != noErr ? status : -1);
-        free(st->scratch);
-        free(st);
-        return -1;
+        goto fail;
     }
 
-    int initialized = 0;
     if (explicit_device) {
         errno = 0;
         char *end = NULL;
@@ -386,7 +427,6 @@ static int ca_prepare(const ech_backend_config *config,
         ca_error(err, err_cap, "AudioUnitInitialize", status);
         goto fail;
     }
-    initialized = 1;
     st->unit_initialized = 1;
 
     if (!explicit_device) {
@@ -409,16 +449,7 @@ static int ca_prepare(const ech_backend_config *config,
     return 0;
 
 fail:
-    if (st->device_listener_installed) {
-        (void)AudioObjectRemovePropertyListener(
-            kAudioObjectSystemObject, &st->device_address,
-            ca_default_device_changed, st);
-        st->device_listener_installed = 0;
-    }
-    if (initialized) AudioUnitUninitialize(st->unit);
-    if (st->unit) AudioComponentInstanceDispose(st->unit);
-    free(st->scratch);
-    free(st);
+    ca_release(st);
     return -1;
 }
 
@@ -450,30 +481,15 @@ static void ca_destroy(void *state) {
     ech_coreaudio_state *st = (ech_coreaudio_state *)state;
     if (!st) return;
     ca_stop(st);
-    if (st->device_listener_installed) {
-        (void)AudioObjectRemovePropertyListener(
-            kAudioObjectSystemObject, &st->device_address,
-            ca_default_device_changed, st);
-        st->device_listener_installed = 0;
-    }
-    if (st->unit) {
-        if (st->unit_initialized) {
-            AudioUnitUninitialize(st->unit);
-            st->unit_initialized = 0;
-        }
-        AudioComponentInstanceDispose(st->unit);
-        st->unit = NULL;
-    }
-    free(st->scratch);
-    free(st);
+    ca_release(st);
 }
 
 static const ech_backend_ops ech_coreaudio_ops = {
-    "coreaudio",
-    ca_prepare,
-    ca_activate,
-    ca_stop,
-    ca_destroy,
+    .name = "coreaudio",
+    .prepare = ca_prepare,
+    .activate = ca_activate,
+    .stop = ca_stop,
+    .destroy = ca_destroy,
 };
 
 const ech_backend_ops *ech_coreaudio_backend_factory(void) {

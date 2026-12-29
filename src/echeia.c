@@ -16,11 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(ECH_HAS_DEFAULT_RENDERER) || ECH_HAS_DEFAULT_RENDERER
+#if ECH_HAS_DEFAULT_RENDERER
 #include "echeia_default_internal.h"
-#define ECH_CORE_HAVE_DEFAULT_RENDERER 1
-#else
-#define ECH_CORE_HAVE_DEFAULT_RENDERER 0
 #endif
 
 #ifdef _WIN32
@@ -187,13 +184,25 @@ uint64_t ech_event_ring_dropped(const ech_event_ring *ring) {
 /* Listener triple buffer                                                    */
 /* ------------------------------------------------------------------------- */
 
+/* The shared state packs the newest published slot index in bits 1..31 and a
+ * dirty flag in bit 0. The writer swaps its back slot with the previous index;
+ * the reader claims the newest slot when the dirty bit is set. */
+#define ECH_TB_DIRTY_BIT 1u
+#define ECH_TB_INDEX_SHIFT 1u
+#define ECH_TB_SLOT_COUNT 3u
+
+static uint32_t listener_tb_state(uint32_t index, int dirty) {
+    return (index << ECH_TB_INDEX_SHIFT) |
+           (dirty ? ECH_TB_DIRTY_BIT : 0u);
+}
+
 void ech_listener_tb_init(ech_listener_tb *tb, const ech_listener *initial) {
-    for (uint32_t i = 0; i < 3u; ++i) {
+    for (uint32_t i = 0; i < ECH_TB_SLOT_COUNT; ++i) {
         tb->slots[i] = *initial;
     }
     tb->front = 0;
     tb->back = 1;
-    atomic_init(&tb->state, 2u << 1);
+    atomic_init(&tb->state, listener_tb_state(2u, 0));
 }
 
 void ech_listener_tb_publish(ech_listener_tb *tb,
@@ -201,16 +210,17 @@ void ech_listener_tb_publish(ech_listener_tb *tb,
     const uint32_t back = tb->back;
     tb->slots[back] = *listener;
     const uint32_t previous = atomic_exchange_explicit(
-        &tb->state, (back << 1) | 1u, memory_order_acq_rel);
-    tb->back = previous >> 1;
+        &tb->state, listener_tb_state(back, 1), memory_order_acq_rel);
+    tb->back = previous >> ECH_TB_INDEX_SHIFT;
 }
 
 void ech_listener_tb_read(ech_listener_tb *tb, ech_listener *out) {
-    uint32_t state = atomic_load_explicit(&tb->state, memory_order_acquire);
-    if (state & 1u) {
+    const uint32_t state =
+        atomic_load_explicit(&tb->state, memory_order_acquire);
+    if (state & ECH_TB_DIRTY_BIT) {
         const uint32_t previous = atomic_exchange_explicit(
-            &tb->state, tb->front << 1, memory_order_acq_rel);
-        tb->front = previous >> 1;
+            &tb->state, listener_tb_state(tb->front, 0), memory_order_acq_rel);
+        tb->front = previous >> ECH_TB_INDEX_SHIFT;
     }
     *out = tb->slots[tb->front];
 }
@@ -220,15 +230,11 @@ void ech_listener_tb_read(ech_listener_tb *tb, ech_listener *out) {
 /* ------------------------------------------------------------------------- */
 
 void ech_listener_default(ech_listener *listener) {
-    listener->position.x = 0.0f;
-    listener->position.y = 0.0f;
-    listener->position.z = 0.0f;
-    listener->forward.x = 0.0f;
-    listener->forward.y = 0.0f;
-    listener->forward.z = -1.0f;
-    listener->up.x = 0.0f;
-    listener->up.y = 1.0f;
-    listener->up.z = 0.0f;
+    *listener = (ech_listener){
+        .position = { .x = 0.0f, .y = 0.0f, .z = 0.0f },
+        .forward = { .x = 0.0f, .y = 0.0f, .z = -1.0f },
+        .up = { .x = 0.0f, .y = 1.0f, .z = 0.0f },
+    };
 }
 
 static int normalize_vec3(ech_vec3 in, ech_vec3 *out) {
@@ -357,29 +363,27 @@ static int listener_equal(const ech_listener *a, const ech_listener *b) {
 /* ------------------------------------------------------------------------- */
 
 ech_config ech_config_default(void) {
-    ech_config config;
-    config.backend = ECH_BACKEND_AUTO;
-    config.app_name = "echeia";
-    config.device = NULL;
-    config.sample_rate = 48000;
-    config.buffer_frames = 256;
-    config.max_voices = 64;
-    return config;
+    return (ech_config){
+        .backend = ECH_BACKEND_AUTO,
+        .app_name = "echeia",
+        .device = NULL,
+        .sample_rate = 48000,
+        .buffer_frames = 256,
+        .max_voices = 64,
+    };
 }
 
 ech_play_desc ech_play_desc_default(void) {
-    ech_play_desc desc;
-    desc.pcm = NULL;
-    desc.position.x = 0.0f;
-    desc.position.y = 0.0f;
-    desc.position.z = 0.0f;
-    desc.gain = 1.0f;
-    desc.pitch = 1.0f;
-    desc.min_distance = 1.0f;
-    desc.max_distance = 64.0f;
-    desc.spatial = 1;
-    desc.priority = 128;
-    return desc;
+    return (ech_play_desc){
+        .pcm = NULL,
+        .position = { .x = 0.0f, .y = 0.0f, .z = 0.0f },
+        .gain = 1.0f,
+        .pitch = 1.0f,
+        .min_distance = 1.0f,
+        .max_distance = 64.0f,
+        .spatial = 1,
+        .priority = 128,
+    };
 }
 
 const ech_backend_ops *ech_offline_backend_factory(void);
@@ -388,36 +392,66 @@ const ech_backend_ops *ech_alsa_backend_factory(void);
 const ech_backend_ops *ech_wasapi_backend_factory(void);
 const ech_backend_ops *ech_coreaudio_backend_factory(void);
 
-typedef struct ech_builtin_backend_entry {
-    ech_backend_descriptor desc;
-} ech_builtin_backend_entry;
+#define ECH_REALTIME_BACKEND_FEATURES                                         \
+    (ECH_BACKEND_FEATURE_REALTIME | ECH_BACKEND_FEATURE_DEVICE_SELECTION |     \
+     ECH_BACKEND_FEATURE_RENDERER_INFO)
 
 static const ech_backend_descriptor ech_builtin_backends[] = {
-    { ECH_BACKEND_ABI_VERSION, ECH_BACKEND_NONE, "none", "built-in", 0u,
-      0u, NULL },
-    { ECH_BACKEND_ABI_VERSION, ECH_BACKEND_OFFLINE, "offline", "built-in", 0u,
-      ECH_BACKEND_FEATURE_OFFLINE | ECH_BACKEND_FEATURE_RENDERER_INFO,
-      ech_offline_backend_factory },
-    { ECH_BACKEND_ABI_VERSION, ECH_BACKEND_PIPEWIRE, "pipewire",
-      "ECHEIA_HAS_PIPEWIRE", 30u,
-      ECH_BACKEND_FEATURE_REALTIME | ECH_BACKEND_FEATURE_DEVICE_SELECTION |
-          ECH_BACKEND_FEATURE_RENDERER_INFO,
-      ech_pipewire_backend_factory },
-    { ECH_BACKEND_ABI_VERSION, ECH_BACKEND_ALSA, "alsa", "ECHEIA_HAS_ALSA",
-      20u,
-      ECH_BACKEND_FEATURE_REALTIME | ECH_BACKEND_FEATURE_DEVICE_SELECTION |
-          ECH_BACKEND_FEATURE_RENDERER_INFO,
-      ech_alsa_backend_factory },
-    { ECH_BACKEND_ABI_VERSION, ECH_BACKEND_WASAPI, "wasapi",
-      "ECHEIA_HAS_WASAPI", 30u,
-      ECH_BACKEND_FEATURE_REALTIME | ECH_BACKEND_FEATURE_DEVICE_SELECTION |
-          ECH_BACKEND_FEATURE_RENDERER_INFO,
-      ech_wasapi_backend_factory },
-    { ECH_BACKEND_ABI_VERSION, ECH_BACKEND_COREAUDIO, "coreaudio",
-      "ECHEIA_HAS_COREAUDIO", 30u,
-      ECH_BACKEND_FEATURE_REALTIME | ECH_BACKEND_FEATURE_DEVICE_SELECTION |
-          ECH_BACKEND_FEATURE_RENDERER_INFO,
-      ech_coreaudio_backend_factory },
+    {
+        .abi_version = ECH_BACKEND_ABI_VERSION,
+        .backend = ECH_BACKEND_NONE,
+        .name = "none",
+        .compile_feature = "built-in",
+        .priority = 0u,
+        .features = 0u,
+        .factory = NULL,
+    },
+    {
+        .abi_version = ECH_BACKEND_ABI_VERSION,
+        .backend = ECH_BACKEND_OFFLINE,
+        .name = "offline",
+        .compile_feature = "built-in",
+        .priority = 0u,
+        .features = ECH_BACKEND_FEATURE_OFFLINE |
+                    ECH_BACKEND_FEATURE_RENDERER_INFO,
+        .factory = ech_offline_backend_factory,
+    },
+    {
+        .abi_version = ECH_BACKEND_ABI_VERSION,
+        .backend = ECH_BACKEND_PIPEWIRE,
+        .name = "pipewire",
+        .compile_feature = "ECHEIA_HAS_PIPEWIRE",
+        .priority = 30u,
+        .features = ECH_REALTIME_BACKEND_FEATURES,
+        .factory = ech_pipewire_backend_factory,
+    },
+    {
+        .abi_version = ECH_BACKEND_ABI_VERSION,
+        .backend = ECH_BACKEND_ALSA,
+        .name = "alsa",
+        .compile_feature = "ECHEIA_HAS_ALSA",
+        .priority = 20u,
+        .features = ECH_REALTIME_BACKEND_FEATURES,
+        .factory = ech_alsa_backend_factory,
+    },
+    {
+        .abi_version = ECH_BACKEND_ABI_VERSION,
+        .backend = ECH_BACKEND_WASAPI,
+        .name = "wasapi",
+        .compile_feature = "ECHEIA_HAS_WASAPI",
+        .priority = 30u,
+        .features = ECH_REALTIME_BACKEND_FEATURES,
+        .factory = ech_wasapi_backend_factory,
+    },
+    {
+        .abi_version = ECH_BACKEND_ABI_VERSION,
+        .backend = ECH_BACKEND_COREAUDIO,
+        .name = "coreaudio",
+        .compile_feature = "ECHEIA_HAS_COREAUDIO",
+        .priority = 30u,
+        .features = ECH_REALTIME_BACKEND_FEATURES,
+        .factory = ech_coreaudio_backend_factory,
+    },
 };
 
 #define ECH_MAX_CUSTOM_BACKENDS 8u
@@ -494,11 +528,7 @@ int ech_backend_register(const ech_backend_descriptor *descriptor, char *err,
         !ech_backend_is_custom(descriptor->backend) ||
         !descriptor->name || !descriptor->name[0] ||
         !descriptor->factory ||
-        (descriptor->features &
-         ~(ECH_BACKEND_FEATURE_OFFLINE | ECH_BACKEND_FEATURE_REALTIME |
-           ECH_BACKEND_FEATURE_DEVICE_SELECTION |
-           ECH_BACKEND_FEATURE_HOTPLUG |
-           ECH_BACKEND_FEATURE_RENDERER_INFO)) != 0u) {
+        (descriptor->features & ~ECH_BACKEND_FEATURE_ALL) != 0u) {
         if (err && err_cap) {
             snprintf(err, err_cap, "invalid backend descriptor");
         }
@@ -654,8 +684,8 @@ static void renderer_shutdown(ech *engine) {
     engine->frame_index = 0;
 }
 
-static void record_unavailable(ech *engine, const char *reason,
-                               ech_engine_status status) {
+static void set_unavailable(ech *engine, const char *reason,
+                            ech_engine_status status, int expose_reason) {
     engine->caps.backend = ECH_BACKEND_NONE;
     engine->caps.backend_name = "none";
     engine->caps.status = status;
@@ -667,7 +697,12 @@ static void record_unavailable(ech *engine, const char *reason,
     engine->backend_state = NULL;
     copy_text(engine->reason, sizeof(engine->reason),
               reason ? reason : "audio backend unavailable");
-    engine->caps.unavailable_reason = engine->reason;
+    engine->caps.unavailable_reason = expose_reason ? engine->reason : NULL;
+}
+
+static void record_unavailable(ech *engine, const char *reason,
+                               ech_engine_status status) {
+    set_unavailable(engine, reason, status, 1);
 }
 
 static int backend_host_render(void *context, float *out, uint32_t frames,
@@ -684,6 +719,106 @@ static int ops_valid(const ech_backend_ops *ops) {
            ops->destroy;
 }
 
+static void reset_start_state(ech *engine) {
+    atomic_store_explicit(&engine->renderer_initialized, 0,
+                          memory_order_release);
+    atomic_store_explicit(&engine->renderer_failed, 0, memory_order_release);
+    atomic_store_explicit(&engine->renderer_error_publishing, 0,
+                          memory_order_release);
+    atomic_store_explicit(&engine->renderer_error_published, 0,
+                          memory_order_release);
+    engine->renderer_error[0] = '\0';
+    atomic_store_explicit(&engine->error_publishing, 0, memory_order_release);
+    atomic_store_explicit(&engine->error_published, 0, memory_order_release);
+    engine->error[0] = '\0';
+}
+
+static void clear_backend_binding(ech *engine) {
+    engine->ops = NULL;
+    engine->backend_state = NULL;
+    engine->resolved_backend = ECH_BACKEND_NONE;
+    engine->active_renderer_state = NULL;
+}
+
+static int prepare_backend(ech *engine, const ech_backend_descriptor *desc,
+                           const ech_backend_ops *ops, char *err,
+                           size_t err_cap, void **state_out,
+                           ech_backend_caps *caps_out) {
+    const ech_backend_config bcfg = {
+        .backend = desc->backend,
+        .app_name = engine->config.app_name,
+        .device = engine->config.device,
+        .sample_rate = engine->config.sample_rate,
+        .buffer_frames = engine->config.buffer_frames,
+        .max_voices = engine->config.max_voices,
+    };
+    const ech_backend_host host = {
+        .context = engine,
+        .render = backend_host_render,
+        .report_error = backend_host_report_error,
+    };
+    ech_backend_caps bcaps;
+    memset(&bcaps, 0, sizeof(bcaps));
+    void *bstate = NULL;
+    int rc = ops->prepare(&bcfg, &host, &bcaps, &bstate, err, err_cap);
+    if (rc != 0) {
+        if (bstate) ops->destroy(bstate);
+        if (err && err_cap && err[0] == '\0') {
+            set_error_text(err, err_cap, "backend prepare failed");
+        }
+        return 0;
+    }
+    if (!bstate || bcaps.sample_rate < ECH_MIN_SAMPLE_RATE ||
+        bcaps.sample_rate > ECH_MAX_SAMPLE_RATE ||
+        bcaps.buffer_frames == 0 ||
+        bcaps.buffer_frames > ECH_MAX_RENDER_FRAMES) {
+        if (bstate) ops->destroy(bstate);
+        set_error_text(err, err_cap, "backend reported invalid capabilities");
+        return 0;
+    }
+    *state_out = bstate;
+    *caps_out = bcaps;
+    return 1;
+}
+
+static int initialize_renderer(ech *engine, const ech_backend_caps *bcaps,
+                               const ech_backend_ops *ops, void *bstate,
+                               char *err, size_t err_cap, void **state_out,
+                               ech_renderer_info *info_out) {
+    const ech_renderer_init rcfg = {
+        .abi_version = ECH_RENDERER_ABI_VERSION,
+        .sample_rate = bcaps->sample_rate,
+        .buffer_frames = bcaps->buffer_frames,
+        .channels = 2u,
+        .format = ECH_RENDER_FORMAT_F32_INTERLEAVED,
+        .max_voices = engine->config.max_voices,
+    };
+    ech_renderer_info rinfo;
+    memset(&rinfo, 0, sizeof(rinfo));
+    void *rstate = engine->renderer.state;
+    char rerr[ECH_REASON_CAPACITY];
+    rerr[0] = '\0';
+    int rc = engine->renderer.init(&rstate, &rcfg, &rinfo, rerr, sizeof(rerr));
+    if (rc != 0) {
+        ops->destroy(bstate);
+        set_error_text(err, err_cap,
+                       rerr[0] ? rerr : "renderer initialization failed");
+        return 0;
+    }
+    if (rinfo.format != ECH_RENDER_FORMAT_F32_INTERLEAVED ||
+        rinfo.channels != 2u ||
+        (rinfo.caps & ~ECH_RENDERER_CAP_PCM_SOURCES) != 0u) {
+        if (engine->renderer.shutdown) engine->renderer.shutdown(rstate);
+        ops->destroy(bstate);
+        set_error_text(err, err_cap,
+                       "renderer: unsupported output format or invalid info");
+        return 0;
+    }
+    *state_out = rstate;
+    *info_out = rinfo;
+    return 1;
+}
+
 /* Start one backend/renderer pair. Returns 0 on success, -1 for a backend
  * startup failure (fallback candidate), and -2 for a renderer failure (fatal
  * to engine creation). */
@@ -696,78 +831,17 @@ static int start_backend(ech *engine, const ech_backend_descriptor *desc,
         return -1;
     }
 
-    atomic_store_explicit(&engine->renderer_initialized, 0,
-                          memory_order_release);
-    atomic_store_explicit(&engine->renderer_failed, 0, memory_order_release);
-    atomic_store_explicit(&engine->renderer_error_publishing, 0,
-                          memory_order_release);
-    atomic_store_explicit(&engine->renderer_error_published, 0,
-                          memory_order_release);
-    engine->renderer_error[0] = '\0';
-    atomic_store_explicit(&engine->error_publishing, 0, memory_order_release);
-    atomic_store_explicit(&engine->error_published, 0, memory_order_release);
-    engine->error[0] = '\0';
+    reset_start_state(engine);
 
-    const ech_backend_config bcfg = {
-        desc->backend,
-        engine->config.app_name,
-        engine->config.device,
-        engine->config.sample_rate,
-        engine->config.buffer_frames,
-        engine->config.max_voices,
-    };
-    const ech_backend_host host = {
-        engine,
-        backend_host_render,
-        backend_host_report_error,
-    };
-    ech_backend_caps bcaps;
-    memset(&bcaps, 0, sizeof(bcaps));
     void *bstate = NULL;
-    int rc = ops->prepare(&bcfg, &host, &bcaps, &bstate, err, err_cap);
-    if (rc != 0) {
-        if (bstate) ops->destroy(bstate);
-        if (err && err_cap && err[0] == '\0') {
-            set_error_text(err, err_cap, "backend prepare failed");
-        }
+    ech_backend_caps bcaps;
+    if (!prepare_backend(engine, desc, ops, err, err_cap, &bstate, &bcaps)) {
         return -1;
     }
-    if (!bstate || bcaps.sample_rate < ECH_MIN_SAMPLE_RATE ||
-        bcaps.sample_rate > ECH_MAX_SAMPLE_RATE ||
-        bcaps.buffer_frames == 0 ||
-        bcaps.buffer_frames > ECH_MAX_RENDER_FRAMES) {
-        if (bstate) ops->destroy(bstate);
-        set_error_text(err, err_cap, "backend reported invalid capabilities");
-        return -1;
-    }
-
-    ech_renderer_init rcfg;
-    memset(&rcfg, 0, sizeof(rcfg));
-    rcfg.abi_version = ECH_RENDERER_ABI_VERSION;
-    rcfg.sample_rate = bcaps.sample_rate;
-    rcfg.buffer_frames = bcaps.buffer_frames;
-    rcfg.channels = 2u;
-    rcfg.format = ECH_RENDER_FORMAT_F32_INTERLEAVED;
-    rcfg.max_voices = engine->config.max_voices;
+    void *rstate = NULL;
     ech_renderer_info rinfo;
-    memset(&rinfo, 0, sizeof(rinfo));
-    void *rstate = engine->renderer.state;
-    char rerr[ECH_REASON_CAPACITY];
-    rerr[0] = '\0';
-    rc = engine->renderer.init(&rstate, &rcfg, &rinfo, rerr, sizeof(rerr));
-    if (rc != 0) {
-        ops->destroy(bstate);
-        set_error_text(err, err_cap,
-                       rerr[0] ? rerr : "renderer initialization failed");
-        return -2;
-    }
-    if (rinfo.format != ECH_RENDER_FORMAT_F32_INTERLEAVED ||
-        rinfo.channels != 2u ||
-        (rinfo.caps & ~ECH_RENDERER_CAP_PCM_SOURCES) != 0u) {
-        if (engine->renderer.shutdown) engine->renderer.shutdown(rstate);
-        ops->destroy(bstate);
-        set_error_text(err, err_cap,
-                       "renderer: unsupported output format or invalid info");
+    if (!initialize_renderer(engine, &bcaps, ops, bstate, err, err_cap,
+                             &rstate, &rinfo)) {
         return -2;
     }
 
@@ -777,7 +851,6 @@ static int start_backend(ech *engine, const ech_backend_descriptor *desc,
     engine->active_renderer_state = rstate;
     engine->renderer_info = rinfo;
     engine->frame_index = 0;
-    atomic_store_explicit(&engine->renderer_failed, 0, memory_order_release);
     atomic_store_explicit(&engine->renderer_initialized, 1,
                           memory_order_release);
     engine->caps.backend = desc->backend;
@@ -789,7 +862,7 @@ static int start_backend(ech *engine, const ech_backend_descriptor *desc,
     engine->caps.features = desc->features;
     engine->reason[0] = '\0';
 
-    rc = ops->activate(bstate, err, err_cap);
+    int rc = ops->activate(bstate, err, err_cap);
     if (rc != 0) {
         if (err && err_cap && err[0] == '\0') {
             set_error_text(err, err_cap, "backend activation failed");
@@ -797,16 +870,8 @@ static int start_backend(ech *engine, const ech_backend_descriptor *desc,
         ops->stop(bstate);
         renderer_shutdown(engine);
         ops->destroy(bstate);
-        engine->ops = NULL;
-        engine->backend_state = NULL;
-        engine->resolved_backend = ECH_BACKEND_NONE;
-        engine->active_renderer_state = NULL;
-        memset(&engine->renderer_info, 0, sizeof(engine->renderer_info));
-        atomic_store_explicit(&engine->renderer_failed, 0,
-                              memory_order_release);
-        record_unavailable(engine, "", ECH_STATUS_SILENT);
-        engine->reason[0] = '\0';
-        engine->caps.unavailable_reason = NULL;
+        clear_backend_binding(engine);
+        set_unavailable(engine, "", ECH_STATUS_SILENT, 0);
         return -1;
     }
     return 0;
@@ -818,46 +883,49 @@ static int renderer_descriptor_valid(const ech_renderer *renderer) {
     return renderer->init && renderer->process && renderer->shutdown;
 }
 
-static ech *create_engine(const ech_config *config,
-                          const ech_renderer *renderer, char *err,
-                          size_t err_cap) {
-    if (err && err_cap) err[0] = '\0';
-    ech_config cfg = config ? *config : ech_config_default();
-    if (!config_valid(&cfg)) {
+static int validate_engine_request(const ech_config *config,
+                                   const ech_renderer *renderer,
+                                   ech_config *cfg_out, char *err,
+                                   size_t err_cap) {
+    *cfg_out = config ? *config : ech_config_default();
+    if (!config_valid(cfg_out)) {
         set_error_text(err, err_cap, "invalid engine configuration");
-        return NULL;
+        return 0;
     }
     if (renderer && !renderer_descriptor_valid(renderer)) {
         set_error_text(err, err_cap, "invalid renderer descriptor or ABI");
-        return NULL;
+        return 0;
     }
     if (!renderer) {
-#if !ECH_CORE_HAVE_DEFAULT_RENDERER
+#if !ECH_HAS_DEFAULT_RENDERER
         set_error_text(err, err_cap,
                        "default renderer not compiled into this build");
-        return NULL;
+        return 0;
 #endif
     }
+    return 1;
+}
 
+static ech *allocate_engine(const ech_config *cfg,
+                            const ech_renderer *renderer) {
     ech *engine = (ech *)ech_alloc_aligned(sizeof(ech), 64);
-    if (!engine) {
-        set_error_text(err, err_cap, "out of memory");
-        return NULL;
-    }
+    if (!engine) return NULL;
     memset(engine, 0, sizeof(*engine));
-    engine->config = cfg;
+    engine->config = *cfg;
     if (!engine->config.app_name) engine->config.app_name = "echeia";
 
-    engine->caps.backend = ECH_BACKEND_NONE;
-    engine->caps.backend_name = "none";
-    engine->caps.unavailable_reason = NULL;
-    engine->caps.status = ECH_STATUS_SILENT;
-    engine->caps.requested_sample_rate = cfg.sample_rate;
-    engine->caps.requested_buffer_frames = cfg.buffer_frames;
-    engine->caps.effective_sample_rate = 0;
-    engine->caps.effective_buffer_frames = 0;
-    engine->caps.max_voices = cfg.max_voices;
-    engine->caps.features = 0;
+    engine->caps = (ech_capabilities){
+        .backend = ECH_BACKEND_NONE,
+        .backend_name = "none",
+        .unavailable_reason = NULL,
+        .status = ECH_STATUS_SILENT,
+        .requested_sample_rate = cfg->sample_rate,
+        .requested_buffer_frames = cfg->buffer_frames,
+        .effective_sample_rate = 0,
+        .effective_buffer_frames = 0,
+        .max_voices = cfg->max_voices,
+        .features = 0,
+    };
 
     ech_event_ring_init(&engine->ring);
     ech_listener default_listener;
@@ -879,84 +947,87 @@ static ech *create_engine(const ech_config *config,
         engine->renderer = *renderer;
         if (!engine->renderer.name) engine->renderer.name = "custom";
     } else {
-#if ECH_CORE_HAVE_DEFAULT_RENDERER
+#if ECH_HAS_DEFAULT_RENDERER
         engine->renderer = *ech_default_renderer_descriptor();
 #else
         engine->renderer.name = "default";
 #endif
     }
     engine->active_renderer_state = engine->renderer.state;
+    return engine;
+}
 
-    if (cfg.backend == ECH_BACKEND_NONE) {
-        record_unavailable(engine,
-                           "none: audio backend disabled by configuration",
-                           ECH_STATUS_SILENT);
-        return engine;
+static void discard_engine(ech *engine) {
+    if (engine->ops && engine->backend_state) {
+        engine->ops->destroy(engine->backend_state);
+    }
+    ech_free_aligned(engine);
+}
+
+static void append_candidate_failure(char *buf, size_t cap, size_t *len,
+                                     int *any_failure, const char *name,
+                                     const char *message) {
+    if (*len > 0) append_reason_text(buf, cap, len, "; ");
+    append_reason_text(buf, cap, len, name);
+    append_reason_text(buf, cap, len, ": ");
+    append_reason_text(buf, cap, len, message);
+    *any_failure = 1;
+}
+
+/* Returns 1 when a backend started, 0 for a recorded fallback engine, and -1
+ * for a fatal renderer failure. */
+static int start_auto_backend(ech *engine, char *err, size_t err_cap) {
+    ech_backend_descriptor candidates[ECH_MAX_BACKEND_CANDIDATES];
+    const size_t count =
+        registry_auto_candidates(candidates, ECH_MAX_BACKEND_CANDIDATES);
+    char failures[ECH_REASON_CAPACITY];
+    size_t failure_len = 0;
+    failures[0] = '\0';
+    int any_failure = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const ech_backend_ops *ops =
+            candidates[i].factory ? candidates[i].factory() : NULL;
+        if (!ops) continue;
+        char berr[ECH_REASON_CAPACITY];
+        const int rc =
+            start_backend(engine, &candidates[i], ops, berr, sizeof(berr));
+        if (rc == 0) {
+            engine->reason[0] = '\0';
+            engine->caps.unavailable_reason = NULL;
+            return 1;
+        }
+        if (rc == -2) {
+            set_error_text(err, err_cap, berr);
+            return -1;
+        }
+        append_candidate_failure(failures, sizeof(failures), &failure_len,
+                                 &any_failure, candidates[i].name,
+                                 berr[0] ? berr : "initialization failed");
     }
 
-    if (cfg.backend == ECH_BACKEND_AUTO) {
-        ech_backend_descriptor candidates[ECH_MAX_BACKEND_CANDIDATES];
-        const size_t count =
-            registry_auto_candidates(candidates, ECH_MAX_BACKEND_CANDIDATES);
-        char failures[ECH_REASON_CAPACITY];
-        size_t failure_len = 0;
-        failures[0] = '\0';
-        int any_failure = 0;
-        for (size_t i = 0; i < count; ++i) {
-            const ech_backend_ops *ops =
-                candidates[i].factory ? candidates[i].factory() : NULL;
-            if (!ops) continue;
-            char berr[ECH_REASON_CAPACITY];
-            const int rc =
-                start_backend(engine, &candidates[i], ops, berr, sizeof(berr));
-            if (rc == 0) {
-                engine->reason[0] = '\0';
-                engine->caps.unavailable_reason = NULL;
-                return engine;
-            }
-            if (rc == -2) {
-                set_error_text(err, err_cap, berr);
-                if (engine->ops && engine->backend_state) {
-                    engine->ops->destroy(engine->backend_state);
-                }
-                ech_free_aligned(engine);
-                return NULL;
-            }
-            const char *message = berr[0] ? berr : "initialization failed";
-            if (failure_len > 0) {
-                append_reason_text(failures, sizeof(failures), &failure_len,
-                                   "; ");
-            }
-            append_reason_text(failures, sizeof(failures), &failure_len,
-                               candidates[i].name);
-            append_reason_text(failures, sizeof(failures), &failure_len, ": ");
-            append_reason_text(failures, sizeof(failures), &failure_len,
-                               message);
-            any_failure = 1;
-        }
-        char reason[ECH_REASON_CAPACITY];
-        size_t reason_len = 0;
-        reason[0] = '\0';
-        append_reason_text(reason, sizeof(reason), &reason_len,
-                           "auto: no audio backend available");
-        if (any_failure) {
-            append_reason_text(reason, sizeof(reason), &reason_len, " (");
-            append_reason_text(reason, sizeof(reason), &reason_len, failures);
-            append_reason_text(reason, sizeof(reason), &reason_len, ")");
-        }
-        record_unavailable(engine, reason, ECH_STATUS_FALLBACK);
-        ech_backend_report_error(engine, engine->reason);
-        return engine;
+    char reason[ECH_REASON_CAPACITY];
+    size_t reason_len = 0;
+    reason[0] = '\0';
+    append_reason_text(reason, sizeof(reason), &reason_len,
+                       "auto: no audio backend available");
+    if (any_failure) {
+        append_reason_text(reason, sizeof(reason), &reason_len, " (");
+        append_reason_text(reason, sizeof(reason), &reason_len, failures);
+        append_reason_text(reason, sizeof(reason), &reason_len, ")");
     }
+    record_unavailable(engine, reason, ECH_STATUS_FALLBACK);
+    ech_backend_report_error(engine, engine->reason);
+    return 0;
+}
 
+static int start_explicit_backend(ech *engine, ech_backend backend, char *err,
+                                  size_t err_cap) {
     ech_backend_descriptor desc;
-    if (!registry_lookup(cfg.backend, &desc)) {
+    if (!registry_lookup(backend, &desc)) {
         if (err && err_cap) {
-            snprintf(err, err_cap, "backend %d: not registered",
-                     (int)cfg.backend);
+            snprintf(err, err_cap, "backend %d: not registered", (int)backend);
         }
-        ech_free_aligned(engine);
-        return NULL;
+        return 0;
     }
     const ech_backend_ops *ops = desc.factory ? desc.factory() : NULL;
     if (!ops) {
@@ -964,19 +1035,52 @@ static ech *create_engine(const ech_config *config,
             snprintf(err, err_cap, "%s: backend not compiled for this platform",
                      desc.name ? desc.name : "backend");
         }
-        ech_free_aligned(engine);
-        return NULL;
+        return 0;
     }
     char berr[ECH_REASON_CAPACITY];
     const int rc = start_backend(engine, &desc, ops, berr, sizeof(berr));
     if (rc != 0) {
         set_error_text(err, err_cap,
                        berr[0] ? berr : "backend initialization failed");
-        ech_free_aligned(engine);
-        return NULL;
+        return 0;
     }
     engine->reason[0] = '\0';
     engine->caps.unavailable_reason = NULL;
+    return 1;
+}
+
+static ech *create_engine(const ech_config *config,
+                          const ech_renderer *renderer, char *err,
+                          size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    ech_config cfg;
+    if (!validate_engine_request(config, renderer, &cfg, err, err_cap)) {
+        return NULL;
+    }
+
+    ech *engine = allocate_engine(&cfg, renderer);
+    if (!engine) {
+        set_error_text(err, err_cap, "out of memory");
+        return NULL;
+    }
+
+    if (cfg.backend == ECH_BACKEND_NONE) {
+        record_unavailable(engine,
+                           "none: audio backend disabled by configuration",
+                           ECH_STATUS_SILENT);
+        return engine;
+    }
+    if (cfg.backend == ECH_BACKEND_AUTO) {
+        if (start_auto_backend(engine, err, err_cap) < 0) {
+            discard_engine(engine);
+            return NULL;
+        }
+        return engine;
+    }
+    if (!start_explicit_backend(engine, cfg.backend, err, err_cap)) {
+        discard_engine(engine);
+        return NULL;
+    }
     return engine;
 }
 
@@ -1045,6 +1149,14 @@ static float sanitize_position_component(float value) {
     return isfinite(value) ? value : 0.0f;
 }
 
+static ech_vec3 sanitize_position(ech_vec3 position) {
+    return (ech_vec3){
+        .x = sanitize_position_component(position.x),
+        .y = sanitize_position_component(position.y),
+        .z = sanitize_position_component(position.z),
+    };
+}
+
 static int engine_renderer_failed(const ech *engine) {
     return engine &&
            atomic_load_explicit(&engine->renderer_failed,
@@ -1082,15 +1194,7 @@ static int push_core_event(ech *engine, uint32_t type, const void *payload,
     return 1;
 }
 
-ech_voice ech_play(ech *engine, const ech_play_desc *desc,
-                   uint64_t timestamp_ns) {
-    if (!engine || !desc || !desc->pcm) return 0;
-    if (atomic_load_explicit(&engine->error_published, memory_order_acquire) ||
-        engine_renderer_failed(engine)) {
-        return 0;
-    }
-    if (!engine_pcm_capable(engine)) return 0;
-
+static int play_desc_valid(const ech_play_desc *desc) {
     const ech_pcm *src = desc->pcm;
     if (!src->samples || src->frame_count == 0) return 0;
     if (src->sample_rate < ECH_MIN_SAMPLE_RATE ||
@@ -1098,38 +1202,30 @@ ech_voice ech_play(ech *engine, const ech_play_desc *desc,
         return 0;
     }
     if (src->channels != 1 && src->channels != 2) return 0;
-    if (!isfinite(desc->gain) || !isfinite(desc->pitch) ||
-        !(desc->pitch > 0.0f)) {
-        return 0;
+    return isfinite(desc->gain) && isfinite(desc->pitch) &&
+           desc->pitch > 0.0f;
+}
+
+static void sanitize_play_loop(ech_pcm *pcm, const ech_pcm *src) {
+    pcm->looped = src->looped ? 1u : 0u;
+    pcm->loop_start = 0;
+    pcm->loop_end = 0;
+    if (!pcm->looped) return;
+    uint32_t start = src->loop_start;
+    uint32_t end = src->loop_end == 0 ? src->frame_count : src->loop_end;
+    if (start > src->frame_count) start = src->frame_count;
+    if (end > src->frame_count) end = src->frame_count;
+    if (end > start && (end - start) >= 2u) {
+        pcm->loop_start = start;
+        pcm->loop_end = end;
+        pcm->looped = 1u;
+    } else {
+        pcm->looped = 0u;
     }
+}
 
-    ech_render_play_event play;
-    memset(&play, 0, sizeof(play));
-    play.pcm = *src;
-    play.pcm.looped = src->looped ? 1u : 0u;
-    play.pcm.loop_start = 0;
-    play.pcm.loop_end = 0;
-    if (play.pcm.looped) {
-        uint32_t start = src->loop_start;
-        uint32_t end = src->loop_end == 0 ? src->frame_count : src->loop_end;
-        if (start > src->frame_count) start = src->frame_count;
-        if (end > src->frame_count) end = src->frame_count;
-        if (end > start && (end - start) >= 2u) {
-            play.pcm.loop_start = start;
-            play.pcm.loop_end = end;
-            play.pcm.looped = 1;
-        } else {
-            play.pcm.looped = 0;
-        }
-    }
-
-    play.position.x = sanitize_position_component(desc->position.x);
-    play.position.y = sanitize_position_component(desc->position.y);
-    play.position.z = sanitize_position_component(desc->position.z);
-    play.gain = ech_clampf(desc->gain < 0.0f ? 0.0f : desc->gain, 0.0f,
-                            ECH_MAX_GAIN);
-    play.pitch = ech_clampf(desc->pitch, ECH_MIN_PITCH, ECH_MAX_PITCH);
-
+static void sanitize_play_distances(const ech_play_desc *desc, float *min_out,
+                                    float *max_out) {
     float min_d = desc->min_distance;
     if (!isfinite(min_d) || min_d <= 0.0f) min_d = 1.0f;
     float max_d = desc->max_distance;
@@ -1139,14 +1235,40 @@ ech_voice ech_play(ech *engine, const ech_play_desc *desc,
         min_d = 1.0f;
         max_d = 64.0f;
     }
-    play.min_distance = min_d;
-    play.max_distance = max_d;
-    play.spatial = desc->spatial ? 1u : 0u;
-    play.priority = desc->priority;
+    *min_out = min_d;
+    *max_out = max_d;
+}
+
+static void fill_play_event(const ech_play_desc *desc, uint64_t voice_id,
+                            ech_render_play_event *play) {
+    const ech_pcm *src = desc->pcm;
+    memset(play, 0, sizeof(*play));
+    play->pcm = *src;
+    sanitize_play_loop(&play->pcm, src);
+    play->position = sanitize_position(desc->position);
+    play->gain =
+        ech_clampf(desc->gain < 0.0f ? 0.0f : desc->gain, 0.0f, ECH_MAX_GAIN);
+    play->pitch = ech_clampf(desc->pitch, ECH_MIN_PITCH, ECH_MAX_PITCH);
+    sanitize_play_distances(desc, &play->min_distance, &play->max_distance);
+    play->spatial = desc->spatial ? 1u : 0u;
+    play->priority = desc->priority;
+    play->voice = voice_id;
+}
+
+ech_voice ech_play(ech *engine, const ech_play_desc *desc,
+                   uint64_t timestamp_ns) {
+    if (!engine || !desc || !desc->pcm) return 0;
+    if (atomic_load_explicit(&engine->error_published, memory_order_acquire) ||
+        engine_renderer_failed(engine)) {
+        return 0;
+    }
+    if (!engine_pcm_capable(engine)) return 0;
+    if (!play_desc_valid(desc)) return 0;
 
     uint64_t candidate = engine->next_voice_id + 1ull;
     if (candidate == 0) candidate = 1ull;
-    play.voice = candidate;
+    ech_render_play_event play;
+    fill_play_event(desc, candidate, &play);
 
     if (!push_core_event(engine, ECH_RENDER_EVENT_PLAY, &play,
                          (uint32_t)sizeof(play), timestamp_ns)) {
@@ -1176,35 +1298,38 @@ int ech_stop_all(ech *engine) {
                : ECH_ERR_FULL;
 }
 
-int ech_update_voice(ech *engine, ech_voice voice,
-                     const ech_voice_update *update) {
-    if (!engine || voice == 0 || !update) return ECH_ERR_INVALID;
+static uint32_t sanitize_voice_update(const ech_voice_update *update,
+                                      ech_voice_update *out) {
     uint32_t flags = update->flags &
         (uint32_t)(ECH_UPDATE_POSITION | ECH_UPDATE_GAIN | ECH_UPDATE_PITCH);
-    ech_voice_update sanitized;
-    memset(&sanitized, 0, sizeof(sanitized));
-
+    memset(out, 0, sizeof(*out));
     if (flags & ECH_UPDATE_POSITION) {
-        sanitized.position.x = sanitize_position_component(update->position.x);
-        sanitized.position.y = sanitize_position_component(update->position.y);
-        sanitized.position.z = sanitize_position_component(update->position.z);
+        out->position = sanitize_position(update->position);
     }
     if (flags & ECH_UPDATE_GAIN) {
         if (isfinite(update->gain)) {
-            sanitized.gain = ech_clampf(update->gain, 0.0f, ECH_MAX_GAIN);
+            out->gain = ech_clampf(update->gain, 0.0f, ECH_MAX_GAIN);
         } else {
             flags &= ~(uint32_t)ECH_UPDATE_GAIN;
         }
     }
     if (flags & ECH_UPDATE_PITCH) {
         if (isfinite(update->pitch) && update->pitch > 0.0f) {
-            sanitized.pitch = ech_clampf(update->pitch, ECH_MIN_PITCH,
-                                         ECH_MAX_PITCH);
+            out->pitch =
+                ech_clampf(update->pitch, ECH_MIN_PITCH, ECH_MAX_PITCH);
         } else {
             flags &= ~(uint32_t)ECH_UPDATE_PITCH;
         }
     }
-    sanitized.flags = flags;
+    out->flags = flags;
+    return flags;
+}
+
+int ech_update_voice(ech *engine, ech_voice voice,
+                     const ech_voice_update *update) {
+    if (!engine || voice == 0 || !update) return ECH_ERR_INVALID;
+    ech_voice_update sanitized;
+    const uint32_t flags = sanitize_voice_update(update, &sanitized);
     if (engine_renderer_failed(engine)) return ECH_ERR_UNSUPPORTED;
     if (flags == 0) return ECH_OK;
     if (!engine->ops) return ECH_OK;
@@ -1294,12 +1419,16 @@ void ech_output_guard(float *out, uint32_t frames) {
         float v = out[i];
         if (!isfinite(v)) {
             v = 0.0f;
-        } else if (v > -FLT_MIN && v < FLT_MIN) {
-            v = 0.0f;
+        } else {
+            v = ech_flush_denormal(v);
         }
-        if (v > 1.0f) v = 1.0f;
-        if (v < -1.0f) v = -1.0f;
-        out[i] = v;
+        out[i] = ech_clampf(v, -1.0f, 1.0f);
+    }
+}
+
+static void zero_output(float *out, uint32_t frames) {
+    if (out && frames > 0) {
+        memset(out, 0, (size_t)frames * 2u * sizeof(float));
     }
 }
 
@@ -1311,14 +1440,38 @@ static void latch_renderer_failure(ech *engine) {
     atomic_store_explicit(&engine->renderer_failed, 1, memory_order_release);
 }
 
+static void fill_render_block(ech_render_block *block, float *out,
+                              uint32_t frames, uint64_t frame_index,
+                              uint64_t anchor_ns, float master_gain,
+                              const ech_render_event *events,
+                              uint32_t event_count,
+                              const ech_listener *listener) {
+    memset(block, 0, sizeof(*block));
+    block->out = out;
+    block->frames = frames;
+    block->frame_index = frame_index;
+    block->anchor_ns = anchor_ns;
+    block->master_gain = master_gain;
+    block->events = events;
+    block->event_count = event_count;
+    block->listener = *listener;
+}
+
+static uint32_t render_block_limit(const ech *engine) {
+    uint32_t limit = engine->renderer_info.max_block_frames;
+    const uint32_t preferred = engine->renderer_info.preferred_block_frames;
+    if (preferred > 0u && (limit == 0u || preferred < limit)) {
+        limit = preferred;
+    }
+    return limit;
+}
+
 int ech_transport_render(ech *engine, float *out, uint32_t frames,
                          uint64_t anchor_ns) {
     if (!engine) return -1;
     if (atomic_load_explicit(&engine->renderer_initialized,
                              memory_order_acquire) == 0) {
-        if (out && frames > 0) {
-            memset(out, 0, (size_t)frames * 2u * sizeof(float));
-        }
+        zero_output(out, frames);
         return -1;
     }
     if (frames > 0 && !out) return -1;
@@ -1331,9 +1484,7 @@ int ech_transport_render(ech *engine, float *out, uint32_t frames,
     }
 
     if (atomic_load_explicit(&engine->renderer_failed, memory_order_acquire)) {
-        if (out && frames > 0) {
-            memset(out, 0, (size_t)frames * 2u * sizeof(float));
-        }
+        zero_output(out, frames);
         return -1;
     }
 
@@ -1346,17 +1497,10 @@ int ech_transport_render(ech *engine, float *out, uint32_t frames,
 
     if (frames == 0) {
         ech_render_block block;
-        memset(&block, 0, sizeof(block));
-        block.out = NULL;
-        block.frames = 0;
-        block.frame_index = engine->frame_index;
-        block.anchor_ns = anchor_ns;
-        block.master_gain = master_gain;
-        block.events = engine->drain_events;
-        block.event_count = event_count;
-        block.listener = listener;
-        const int rc = engine->renderer.process(renderer_state, &block);
-        if (rc != 0) {
+        fill_render_block(&block, NULL, 0, engine->frame_index, anchor_ns,
+                          master_gain, engine->drain_events, event_count,
+                          &listener);
+        if (engine->renderer.process(renderer_state, &block) != 0) {
             latch_renderer_failure(engine);
             return -1;
         }
@@ -1364,38 +1508,28 @@ int ech_transport_render(ech *engine, float *out, uint32_t frames,
     }
 
     uint32_t offset = 0;
-    uint32_t first = 1;
-    const uint32_t max_block = engine->renderer_info.max_block_frames;
-    const uint32_t preferred = engine->renderer_info.preferred_block_frames;
-    uint32_t limit = max_block;
-    if (preferred > 0u && (limit == 0u || preferred < limit)) {
-        limit = preferred;
-    }
+    bool first = true;
+    const uint32_t limit = render_block_limit(engine);
     while (offset < frames) {
         uint32_t chunk = frames - offset;
         if (limit > 0u && chunk > limit) chunk = limit;
 
         ech_render_block block;
-        memset(&block, 0, sizeof(block));
-        block.out = out + (size_t)offset * 2u;
-        block.frames = chunk;
-        block.frame_index = engine->frame_index;
-        block.anchor_ns = anchor_ns + ech_frame_offset_ns(offset, rate);
-        block.master_gain = master_gain;
-        block.events = first ? engine->drain_events : NULL;
-        block.event_count = first ? event_count : 0;
-        block.listener = listener;
-
-        const int rc = engine->renderer.process(renderer_state, &block);
-        if (rc != 0) {
+        fill_render_block(&block, out + (size_t)offset * 2u, chunk,
+                          engine->frame_index,
+                          anchor_ns + ech_frame_offset_ns(offset, rate),
+                          master_gain,
+                          first ? engine->drain_events : NULL,
+                          first ? event_count : 0u, &listener);
+        if (engine->renderer.process(renderer_state, &block) != 0) {
             latch_renderer_failure(engine);
-            memset(out, 0, (size_t)frames * 2u * sizeof(float));
+            zero_output(out, frames);
             return -1;
         }
         ech_output_guard(block.out, chunk);
         engine->frame_index += chunk;
         offset += chunk;
-        first = 0;
+        first = false;
     }
     return 0;
 }

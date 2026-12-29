@@ -21,8 +21,8 @@
 
 #define ECH_VERSION_MAJOR 3
 #define ECH_VERSION_MINOR 0
-#define ECH_VERSION_PATCH 0
-#define ECH_VERSION_STRING "3.0.0"
+#define ECH_VERSION_PATCH 1
+#define ECH_VERSION_STRING "3.0.1"
 
 /* Build configuration: 1 when the built-in voice renderer is available. */
 #ifndef ECH_HAS_DEFAULT_RENDERER

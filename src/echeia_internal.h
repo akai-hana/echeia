@@ -13,6 +13,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -24,6 +25,10 @@
 #define ECH_MAX_GAIN 8.0f
 #define ECH_MIN_PITCH 0.0625f
 #define ECH_MAX_PITCH 16.0f
+#define ECH_BACKEND_FEATURE_ALL                                                \
+    (ECH_BACKEND_FEATURE_OFFLINE | ECH_BACKEND_FEATURE_REALTIME |              \
+     ECH_BACKEND_FEATURE_DEVICE_SELECTION | ECH_BACKEND_FEATURE_HOTPLUG |      \
+     ECH_BACKEND_FEATURE_RENDERER_INFO)
 
 #if defined(_MSC_VER)
 #define ECH_ALIGNAS(n) __declspec(align(n))
@@ -31,10 +36,14 @@
 #define ECH_ALIGNAS(n) _Alignas(n)
 #endif
 
-static inline float ech_clean_f32(float value) {
-    if (!isfinite(value)) return 0.0f;
+static inline float ech_flush_denormal(float value) {
     if (value > -FLT_MIN && value < FLT_MIN) return 0.0f;
     return value;
+}
+
+static inline float ech_clean_f32(float value) {
+    if (!isfinite(value)) return 0.0f;
+    return ech_flush_denormal(value);
 }
 
 static inline float ech_clampf(float value, float lo, float hi) {
