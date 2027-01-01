@@ -42,6 +42,8 @@ const ech_backend_ops *ech_wasapi_backend_factory(void) { return NULL; }
 #include <string.h>
 
 #define ECH_WASAPI_ERROR_CAP 256u
+#define ECH_WASAPI_START_TIMEOUT_MS 3000u
+#define ECH_WASAPI_STOP_TIMEOUT_MS 3000u
 /* Keep the handful of WASAPI GUIDs local so C11 builds do not depend on
  * initguid.h / uuid.lib symbol emission quirks across Windows toolchains. */
 static const GUID ech_guid_clsid_mmdevice_enumerator = {
@@ -133,20 +135,35 @@ typedef struct ech_wasapi_state {
     HANDLE activate_event;
     HANDLE thread;
     _Atomic int setup_ok;
+    _Atomic int error_lock;
     char error[ECH_WASAPI_ERROR_CAP];
     _Atomic int stop;
     _Atomic int active;
     _Atomic int started;
+    _Atomic int refs;
     int thread_joined;
 } ech_wasapi_state;
 
+static void wasapi_error_lock(ech_wasapi_state *st) {
+    while (atomic_exchange_explicit(&st->error_lock, 1,
+                                    memory_order_acquire) != 0) {
+    }
+}
+
+static void wasapi_error_unlock(ech_wasapi_state *st) {
+    atomic_store_explicit(&st->error_lock, 0, memory_order_release);
+}
+
 static void wasapi_set_error_format(ech_wasapi_state *st, const char *format,
                                     ...) {
-    if (st->error[0]) return;
-    va_list args;
-    va_start(args, format);
-    vsnprintf(st->error, sizeof(st->error), format, args);
-    va_end(args);
+    wasapi_error_lock(st);
+    if (!st->error[0]) {
+        va_list args;
+        va_start(args, format);
+        vsnprintf(st->error, sizeof(st->error), format, args);
+        va_end(args);
+    }
+    wasapi_error_unlock(st);
 }
 
 static void wasapi_set_error(ech_wasapi_state *st, const char *what,
@@ -455,6 +472,9 @@ static int wasapi_setup_stream(ech_wasapi_state *st) {
     return wasapi_configure_buffer(st);
 }
 
+static void wasapi_free_state(ech_wasapi_state *st);
+static void wasapi_state_release(ech_wasapi_state *st);
+
 static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
     ech_wasapi_state *st = (ech_wasapi_state *)arg;
     HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -464,6 +484,7 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
                                 "wasapi: CoInitializeEx failed (0x%08lX)",
                                 (unsigned long)co);
         SetEvent(st->ready_event);
+        wasapi_state_release(st);
         return 1;
     }
 
@@ -471,6 +492,7 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
         SetEvent(st->ready_event);
         wasapi_release_com(st);
         CoUninitialize();
+        wasapi_state_release(st);
         return 1;
     }
 
@@ -570,6 +592,7 @@ static DWORD WINAPI wasapi_thread_main(LPVOID arg) {
     }
     wasapi_release_com(st);
     if (com_initialized) CoUninitialize();
+    wasapi_state_release(st);
     return 0;
 }
 
@@ -583,6 +606,13 @@ static void wasapi_free_state(ech_wasapi_state *st) {
     if (st->activate_event) CloseHandle(st->activate_event);
     if (st->thread) CloseHandle(st->thread);
     free(st);
+}
+
+static void wasapi_state_release(ech_wasapi_state *st) {
+    if (!st) return;
+    if (atomic_fetch_sub_explicit(&st->refs, 1, memory_order_acq_rel) == 1) {
+        wasapi_free_state(st);
+    }
 }
 
 static int wasapi_prepare(const ech_backend_config *config,
@@ -599,8 +629,10 @@ static int wasapi_prepare(const ech_backend_config *config,
     st->config = *config;
     atomic_init(&st->stop, 0);
     atomic_init(&st->setup_ok, 0);
+    atomic_init(&st->error_lock, 0);
     atomic_init(&st->active, 0);
     atomic_init(&st->started, 0);
+    atomic_init(&st->refs, 1);
 
     st->ready_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     st->buffer_event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -615,8 +647,13 @@ static int wasapi_prepare(const ech_backend_config *config,
         return -1;
     }
 
+    /* One reference belongs to this caller and one to the playback thread.
+     * Whichever finishes last frees the state, so a timed-out startup or stop
+     * can return without racing the thread. */
+    atomic_store_explicit(&st->refs, 2, memory_order_relaxed);
     st->thread = CreateThread(NULL, 0, wasapi_thread_main, st, 0, NULL);
     if (!st->thread) {
+        atomic_store_explicit(&st->refs, 1, memory_order_relaxed);
         if (err && err_cap) {
             snprintf(err, err_cap, "wasapi: CreateThread failed");
         }
@@ -624,21 +661,40 @@ static int wasapi_prepare(const ech_backend_config *config,
         return -1;
     }
 
-    const DWORD wait = WaitForSingleObject(st->ready_event, INFINITE);
+    const DWORD wait =
+        WaitForSingleObject(st->ready_event, ECH_WASAPI_START_TIMEOUT_MS);
+    if (wait == WAIT_TIMEOUT) {
+        atomic_store_explicit(&st->stop, 1, memory_order_release);
+        if (st->stop_event) SetEvent(st->stop_event);
+        if (st->activate_event) SetEvent(st->activate_event);
+        if (err && err_cap) {
+            snprintf(err, err_cap, "wasapi: audio stream initialization timed out");
+        }
+        wasapi_state_release(st);
+        return -1;
+    }
     const int ok = wait == WAIT_OBJECT_0 &&
                    atomic_load_explicit(&st->setup_ok,
                                         memory_order_acquire) != 0;
     if (!ok) {
-        WaitForSingleObject(st->thread, INFINITE);
+        char message[ECH_WASAPI_ERROR_CAP];
+        message[0] = '\0';
+        if (wait == WAIT_OBJECT_0) {
+            wasapi_error_lock(st);
+            snprintf(message, sizeof(message), "%s", st->error);
+            wasapi_error_unlock(st);
+        }
+        atomic_store_explicit(&st->stop, 1, memory_order_release);
+        if (st->stop_event) SetEvent(st->stop_event);
         if (err && err_cap) {
-            if (st->error[0]) {
-                snprintf(err, err_cap, "%s", st->error);
+            if (message[0]) {
+                snprintf(err, err_cap, "%s", message);
             } else {
                 snprintf(err, err_cap,
                          "wasapi: audio stream initialization failed");
             }
         }
-        wasapi_free_state(st);
+        wasapi_state_release(st);
         return -1;
     }
 
@@ -673,8 +729,10 @@ static void wasapi_stop(void *state) {
     atomic_store_explicit(&st->stop, 1, memory_order_release);
     if (st->stop_event) SetEvent(st->stop_event);
     if (st->thread && !st->thread_joined) {
-        WaitForSingleObject(st->thread, INFINITE);
-        st->thread_joined = 1;
+        if (WaitForSingleObject(st->thread, ECH_WASAPI_STOP_TIMEOUT_MS) ==
+            WAIT_OBJECT_0) {
+            st->thread_joined = 1;
+        }
     }
 }
 
@@ -682,7 +740,7 @@ static void wasapi_destroy(void *state) {
     ech_wasapi_state *st = (ech_wasapi_state *)state;
     if (!st) return;
     wasapi_stop(st);
-    wasapi_free_state(st);
+    wasapi_state_release(st);
 }
 
 static const ech_backend_ops ech_wasapi_ops = {

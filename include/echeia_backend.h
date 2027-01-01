@@ -80,9 +80,11 @@ typedef struct ech_backend_descriptor {
 /* Register a custom backend for subsequent engine creation. The descriptor is
  * copied; name, compile_feature, and the static ops returned by factory must
  * remain valid for the process lifetime. Safe to call from any thread. Returns
- * ECH_OK, ECH_ERR_INVALID, or ECH_ERR_FULL. */
-int ech_backend_register(const ech_backend_descriptor *descriptor,
-                         char *err, size_t err_cap);
+ * ECH_OK, ECH_ERR_INVALID, or ECH_ERR_FULL. A custom backend that advertises
+ * ECH_BACKEND_FEATURE_MANUAL_RENDER must not run callbacks unless activated,
+ * and must tolerate host->render() being called by the application. */
+ECH_API int ech_backend_register(const ech_backend_descriptor *descriptor,
+                                 char *err, size_t err_cap);
 
 #ifdef __cplusplus
 }

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * Echeia renderer ABI, version 2.
+ * Echeia renderer ABI, version 3.
  *
  * A renderer owns audio generation for each block. The transport owns backend
  * callbacks, the render clock, event ring, listener snapshots, chunking, and
@@ -28,13 +28,18 @@
 extern "C" {
 #endif
 
-#define ECH_RENDERER_ABI_VERSION 2u
-#define ECH_RENDER_EVENT_PAYLOAD_MAX 128u
+#define ECH_RENDERER_ABI_VERSION 3u
+/* Largest user/core event payload. The built-in voice commands fit in 80
+ * bytes, keeping the ring compact for embedded and multi-engine use. */
+#define ECH_RENDER_EVENT_PAYLOAD_MAX 80u
 #define ECH_RENDER_EVENT_USER_MIN 0x10000u
 
 #define ECH_RENDER_FORMAT_F32_INTERLEAVED 1u
 
 #define ECH_RENDERER_CAP_PCM_SOURCES (1u << 0)
+/* Renderer guarantees output is already finite, clamped to [-1, 1], and
+ * denormal-free; the transport skips its redundant final guard pass. */
+#define ECH_RENDERER_CAP_OUTPUT_GUARDED (1u << 1)
 
 /* Core event types; user/renderer types start at ECH_RENDER_EVENT_USER_MIN. */
 #define ECH_RENDER_EVENT_PLAY 1u
@@ -48,7 +53,7 @@ typedef struct ech_render_event {
     uint64_t timestamp_ns;
     uint64_t sequence;
     union {
-        long double alignment;
+        uint64_t alignment;
         void *pointer;
         unsigned char bytes[ECH_RENDER_EVENT_PAYLOAD_MAX];
     } payload;
@@ -123,24 +128,25 @@ typedef struct ech_renderer {
  * no default renderer, creation fails with a clear error. The descriptor is
  * copied; init owns resources it creates via *state and shutdown releases
  * them (including any replacement of descriptor state). */
-struct ech *ech_create_with_renderer_ex(const struct ech_config *config,
-                                        const ech_renderer *renderer,
-                                        char *err, size_t err_cap);
-struct ech *ech_create_with_renderer(const struct ech_config *config,
-                                     const ech_renderer *renderer);
+ECH_API struct ech *ech_create_with_renderer_ex(const struct ech_config *config,
+                                                const ech_renderer *renderer,
+                                                char *err, size_t err_cap);
+ECH_API struct ech *ech_create_with_renderer(const struct ech_config *config,
+                                             const ech_renderer *renderer);
 
 /* Single-producer event posting. type >= ECH_RENDER_EVENT_USER_MIN; returns
  * ECH_OK, ECH_ERR_INVALID, ECH_ERR_UNSUPPORTED (no active renderer or failed),
  * or ECH_ERR_FULL (ring full; increments ech_dropped_commands()). */
-int ech_post_render_event(struct ech *engine, uint32_t type,
-                          const void *payload, uint32_t payload_size,
-                          uint64_t timestamp_ns);
+ECH_API int ech_post_render_event(struct ech *engine, uint32_t type,
+                                  const void *payload, uint32_t payload_size,
+                                  uint64_t timestamp_ns);
 
 /* Active renderer diagnostics; NULL when none is active. Pointers remain
  * valid until destroy() (renderer_error becomes stable once published). */
-const ech_renderer_info *ech_renderer_info_get(const struct ech *engine);
-const char *ech_renderer_name(const struct ech *engine);
-const char *ech_renderer_error(const struct ech *engine);
+ECH_API const ech_renderer_info *ech_renderer_info_get(
+    const struct ech *engine);
+ECH_API const char *ech_renderer_name(const struct ech *engine);
+ECH_API const char *ech_renderer_error(const struct ech *engine);
 
 #ifdef __cplusplus
 }

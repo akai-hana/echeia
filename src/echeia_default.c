@@ -104,6 +104,7 @@ static void handle_update(ech_default_state *st, uint64_t voice_id,
         if (slot->state == ECH_VOICE_FREE || slot->id != voice_id) continue;
         if (update->flags & ECH_UPDATE_POSITION) {
             slot->position = update->position;
+            slot->spatial_has_basis = 0;
         }
         if (update->flags & ECH_UPDATE_GAIN) {
             ech_ramp_retarget(&slot->gain, update->gain, frames);
@@ -187,7 +188,8 @@ static int default_renderer_init(void **state_ptr, const ech_renderer_init *cfg,
     info->preferred_block_frames = cfg->buffer_frames;
     info->format = ECH_RENDER_FORMAT_F32_INTERLEAVED;
     info->channels = 2u;
-    info->caps = ECH_RENDERER_CAP_PCM_SOURCES;
+    info->caps = ECH_RENDERER_CAP_PCM_SOURCES |
+                 ECH_RENDERER_CAP_OUTPUT_GUARDED;
     *state_ptr = st;
     return 0;
 }
@@ -234,8 +236,14 @@ static int default_renderer_process(void *state,
 
     if (block->frames == 0) return 0;
 
-    const ech_listener_basis basis =
-        ech_compute_listener_basis(&block->listener);
+    if (!st->listener_basis_valid ||
+        memcmp(&st->listener_snapshot, &block->listener,
+               sizeof(block->listener)) != 0) {
+        st->listener_snapshot = block->listener;
+        st->listener_basis = ech_compute_listener_basis(&block->listener);
+        st->listener_basis_valid = 1;
+    }
+    const ech_listener_basis basis = st->listener_basis;
     memset(block->out, 0, (size_t)block->frames * 2u * sizeof(float));
 
     for (uint32_t i = 0; i < st->voice_count; ++i) {

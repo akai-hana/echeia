@@ -13,6 +13,7 @@ set(_cases
     "standalone_echeia_renderer.h|#include <echeia_renderer.h>\n"
     "standalone_echeia_offline.h|#include <echeia_offline.h>\n"
     "standalone_echeia_backend.h|#include <echeia_backend.h>\n"
+    "standalone_echeia_simple.h|#include <echeia_simple.h>\n"
     "standalone_echeia_all.h|#include <echeia_all.h>\n"
     "order_echeia_then_renderer|#include <echeia.h>\n#include <echeia_renderer.h>\n"
     "order_renderer_then_echeia|#include <echeia_renderer.h>\n#include <echeia.h>\n"

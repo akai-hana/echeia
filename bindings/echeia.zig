@@ -33,6 +33,7 @@ pub const RendererStats = c.ech_renderer_stats;
 pub const renderer_abi_version: u32 = c.ECH_RENDERER_ABI_VERSION;
 pub const render_event_payload_max: u32 = c.ECH_RENDER_EVENT_PAYLOAD_MAX;
 pub const renderer_cap_pcm_sources: u32 = c.ECH_RENDERER_CAP_PCM_SOURCES;
+pub const renderer_cap_output_guarded: u32 = c.ECH_RENDERER_CAP_OUTPUT_GUARDED;
 pub const render_format_f32_interleaved: u32 = c.ECH_RENDER_FORMAT_F32_INTERLEAVED;
 pub const render_event_user_min: u32 = c.ECH_RENDER_EVENT_USER_MIN;
 
@@ -55,6 +56,11 @@ pub const feature_realtime: u32 = c.ECH_BACKEND_FEATURE_REALTIME;
 pub const feature_device_selection: u32 = c.ECH_BACKEND_FEATURE_DEVICE_SELECTION;
 pub const feature_hotplug: u32 = c.ECH_BACKEND_FEATURE_HOTPLUG;
 pub const feature_renderer_info: u32 = c.ECH_BACKEND_FEATURE_RENDERER_INFO;
+pub const feature_manual_render: u32 = c.ECH_BACKEND_FEATURE_MANUAL_RENDER;
+
+pub const min_event_capacity: u32 = c.ECH_MIN_EVENT_CAPACITY;
+pub const max_event_capacity: u32 = c.ECH_MAX_EVENT_CAPACITY;
+pub const default_event_capacity: u32 = c.ECH_DEFAULT_EVENT_CAPACITY;
 
 pub const update_position: u32 = c.ECH_UPDATE_POSITION;
 pub const update_gain: u32 = c.ECH_UPDATE_GAIN;
@@ -70,6 +76,10 @@ pub const version_minor: u32 = c.ECH_VERSION_MINOR;
 pub const version_patch: u32 = c.ECH_VERSION_PATCH;
 pub const version_string: []const u8 = c.ECH_VERSION_STRING;
 pub const has_default_renderer: bool = c.ECH_HAS_DEFAULT_RENDERER != 0;
+
+pub fn hasDefaultRendererRuntime() bool {
+    return c.ech_has_default_renderer() != 0;
+}
 
 pub fn defaultConfig() Config {
     return c.ech_config_default();
@@ -133,9 +143,25 @@ pub fn rendererError(engine: *const Engine) ?[]const u8 {
     return std.mem.span(@as([*:0]const u8, @ptrCast(text)));
 }
 
-/// Immutable capabilities; valid until `destroy`.
+/// Immutable capabilities snapshot; the returned pointer is valid until
+/// `destroy`, though a later renderer failure publishes a newer snapshot.
 pub fn capabilities(engine: *const Engine) *const Capabilities {
     return @ptrCast(c.ech_capabilities_get(engine));
+}
+
+pub fn isReady(engine: *const Engine) bool {
+    return c.ech_is_ready(engine) != 0;
+}
+
+/// Generic manual-clock render path for engines whose backend advertises
+/// `feature_manual_render` (including OFFLINE).
+pub fn render(engine: *Engine, out: []f32, anchor_ns: u64) c_int {
+    if ((out.len & 1) != 0) return c.ECH_ERR_INVALID;
+    const frames = out.len / 2;
+    if (frames > std.math.maxInt(u32)) return c.ECH_ERR_INVALID;
+    var dummy: f32 = 0.0;
+    const ptr: [*]f32 = if (out.len == 0) @ptrCast(&dummy) else out.ptr;
+    return c.ech_render(engine, ptr, @intCast(frames), anchor_ns);
 }
 
 /// Monotonic nanosecond clock shared with all Echeia timestamps.
@@ -158,6 +184,32 @@ pub fn masterGain(engine: *const Engine) f32 {
 
 pub fn play(engine: *Engine, desc: *const PlayDesc, timestamp_ns: u64) Voice {
     return c.ech_play(engine, desc, timestamp_ns);
+}
+
+pub fn playAt(engine: *Engine, desc: *const PlayDesc, timestamp_ns: u64) Voice {
+    return c.ech_play_at(engine, desc, timestamp_ns);
+}
+
+pub fn playNow(engine: *Engine, desc: *const PlayDesc) Voice {
+    return c.ech_play_now(engine, desc);
+}
+
+pub fn setVoicePosition(engine: *Engine, voice: Voice, position: Vec3) c_int {
+    return c.ech_set_voice_position(engine, voice, position);
+}
+
+pub fn setVoiceGain(engine: *Engine, voice: Voice, gain: f32) c_int {
+    return c.ech_set_voice_gain(engine, voice, gain);
+}
+
+pub fn setVoicePitch(engine: *Engine, voice: Voice, pitch: f32) c_int {
+    return c.ech_set_voice_pitch(engine, voice, pitch);
+}
+
+pub fn lastError(engine: *const Engine) ?[]const u8 {
+    const text = c.ech_last_error(engine);
+    if (text == null) return null;
+    return std.mem.span(@as([*:0]const u8, @ptrCast(text)));
 }
 
 pub fn stop(engine: *Engine, voice: Voice) c_int {
@@ -202,6 +254,37 @@ pub fn offlineRender(engine: *Engine, out: []f32, period_start_ns: u64) c_int {
     var dummy: f32 = 0.0;
     const ptr: [*]f32 = if (out.len == 0) @ptrCast(&dummy) else out.ptr;
     return c.ech_offline_render(engine, ptr, @intCast(frames), period_start_ns);
+}
+
+// Optional single-engine convenience facade.
+pub fn init() c_int {
+    return c.ech_init();
+}
+
+pub fn shutdown() void {
+    c.ech_shutdown();
+}
+
+pub fn globalEngine() ?*Engine {
+    return c.ech_global();
+}
+
+pub fn playSimple(pcm: *const Pcm) Voice {
+    return c.ech_play_simple(pcm);
+}
+
+pub fn stopSimple(voice: Voice) c_int {
+    return c.ech_stop_simple(voice);
+}
+
+pub fn stopAllSimple() c_int {
+    return c.ech_stop_all_simple();
+}
+
+pub fn simpleError() ?[]const u8 {
+    const text = c.ech_simple_error();
+    if (text == null) return null;
+    return std.mem.span(@as([*:0]const u8, @ptrCast(text)));
 }
 
 /// Null-terminated C diagnostic string to a slice; null becomes "".

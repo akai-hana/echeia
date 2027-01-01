@@ -1,7 +1,7 @@
 .\" SPDX-License-Identifier: MPL-2.0
-.Dd December 29, 2026
+.Dd January 1, 2027
 .Dt ECHEIA 3
-.Os "Echeia 3.0.1"
+.Os "Echeia 3.1.0"
 .Sh NAME
 .Nm echeia
 .Nd low-latency audio transport with replaceable renderers
@@ -10,12 +10,15 @@
 .In echeia_renderer.h
 .In echeia_offline.h
 .In echeia_backend.h
+.In echeia_simple.h
 .In echeia_all.h
 .Pp
 .Ft ech_config
 .Fn ech_config_default void
 .Ft ech_play_desc
 .Fn ech_play_desc_default void
+.Ft int
+.Fn ech_has_default_renderer void
 .Pp
 .Ft ech *
 .Fn ech_create_ex "const ech_config *config" "char *err" "size_t err_cap"
@@ -30,6 +33,12 @@
 .Pp
 .Ft const ech_capabilities *
 .Fn ech_capabilities_get "const ech *engine"
+.Ft int
+.Fn ech_is_ready "const ech *engine"
+.Ft const char *
+.Fn ech_last_error "const ech *engine"
+.Ft int
+.Fn ech_render "ech *engine" "float *out" "uint32_t frames" "uint64_t anchor_ns"
 .Ft uint64_t
 .Fn ech_now_ns void
 .Ft void
@@ -41,12 +50,22 @@
 .Pp
 .Ft ech_voice
 .Fn ech_play "ech *engine" "const ech_play_desc *desc" "uint64_t timestamp_ns"
+.Ft ech_voice
+.Fn ech_play_now "ech *engine" "const ech_play_desc *desc"
+.Ft ech_voice
+.Fn ech_play_at "ech *engine" "const ech_play_desc *desc" "uint64_t timestamp_ns"
 .Ft int
 .Fn ech_stop "ech *engine" "ech_voice voice"
 .Ft int
 .Fn ech_stop_all "ech *engine"
 .Ft int
 .Fn ech_update_voice "ech *engine" "ech_voice voice" "const ech_voice_update *update"
+.Ft int
+.Fn ech_set_voice_position "ech *engine" "ech_voice voice" "ech_vec3 position"
+.Ft int
+.Fn ech_set_voice_gain "ech *engine" "ech_voice voice" "float gain"
+.Ft int
+.Fn ech_set_voice_pitch "ech *engine" "ech_voice voice" "float pitch"
 .Ft uint64_t
 .Fn ech_dropped_commands "const ech *engine"
 .Ft uint64_t
@@ -69,6 +88,21 @@
 .Fn ech_backend_register "const ech_backend_descriptor *descriptor" "char *err" "size_t err_cap"
 .Ft int
 .Fn ech_backend_is_custom "ech_backend backend"
+.Pp
+.Ft int
+.Fn ech_init void
+.Ft void
+.Fn ech_shutdown void
+.Ft ech *
+.Fn ech_global void
+.Ft ech_voice
+.Fn ech_play_simple "const ech_pcm *pcm"
+.Ft int
+.Fn ech_stop_simple "ech_voice voice"
+.Ft int
+.Fn ech_stop_all_simple void
+.Ft const char *
+.Fn ech_simple_error void
 .Sh DESCRIPTION
 Echeia is a plain C11 audio library. The transport owns the backend connection,
 render clock, period anchors, bounded single-producer/single-consumer renderer
@@ -76,7 +110,7 @@ event ring, listener snapshots, master gain state, block chunking, and final
 output guard. A renderer owns audio generation and all renderer-specific state.
 The built-in default renderer owns voice slots, stealing, spatialization,
 ramps, and dropped-voice accounting; applications may replace it through
-renderer ABI version 2.
+renderer ABI version 3.
 .Pp
 The version macros are
 .Dv ECH_VERSION_MAJOR ,
@@ -90,6 +124,16 @@ defaults to
 and is
 .Dv 0
 in builds without the built-in renderer.
+.Fn ech_has_default_renderer
+reports the same setting at run time so installed consumers can detect the
+compiled configuration without matching compile definitions.
+The export annotation is
+.Dv ECH_API .
+Windows shared-library builds define
+.Dv ECH_BUILDING_LIBRARY
+for the library itself and
+.Dv ECH_STATIC
+for static consumers; Unix builds use default ELF/Mach-O symbol visibility.
 All timestamps use the monotonic nanosecond clock
 .Fn ech_now_ns .
 .Pp
@@ -97,11 +141,13 @@ The public headers are independently includable:
 .Vt echeia.h
 contains the core transport and voice API,
 .Vt echeia_renderer.h
-contains renderer ABI v2,
+contains renderer ABI v3,
 .Vt echeia_offline.h
 contains offline rendering,
 .Vt echeia_backend.h
-contains the backend seam, and
+contains the backend seam,
+.Vt echeia_simple.h
+contains the optional single-engine facade, and
 .Vt echeia_all.h
 includes all of them.
 .Sh CONFIGURATION AND CREATION
@@ -110,7 +156,8 @@ returns a configuration with backend
 .Dv ECH_BACKEND_AUTO ,
 app name
 .Dq echeia ,
-null device, sample rate 48000, buffer size 256 frames, and 64 voices.
+null device, sample rate 48000, buffer size 256 frames, 64 voices, and an
+event ring capacity of 512 entries.
 The fields of
 .Vt ech_config
 must satisfy 8000 through 192000 for
@@ -127,6 +174,14 @@ and 1 through 256 for
 .Fa max_voices
 (see
 .Dv ECH_MAX_VOICES_LIMIT ) .
+.Fa event_capacity
+must be a power of two from
+.Dv ECH_MIN_EVENT_CAPACITY
+(64) through
+.Dv ECH_MAX_EVENT_CAPACITY
+(4096);
+.Dv ECH_DEFAULT_EVENT_CAPACITY
+is 512.
 Backend identifiers are
 .Dv ECH_BACKEND_NONE ,
 .Dv ECH_BACKEND_AUTO ,
@@ -226,10 +281,11 @@ An initialized engine owns its backend and renderer resources until
 stops the backend, shuts down the active renderer, and destroys backend state.
 .Pp
 .Fn ech_capabilities_get
-returns an immutable
-.Vt ech_capabilities
-valid until
+returns an immutable capability snapshot valid until
 .Fn ech_destroy .
+A renderer process failure publishes a replacement snapshot, so callers should
+not assume pointer identity across a failure, but every previously returned
+pointer remains valid until destroy.
 Its
 .Va backend ,
 .Va backend_name ,
@@ -249,6 +305,17 @@ and
 are authoritative only after activation with status
 .Dv ECH_STATUS_INITIALIZED ;
 otherwise they are 0.
+.Fn ech_is_ready
+reports whether the engine is initialized and its renderer is active.
+.Fn ech_last_error
+returns the renderer error, backend error, or unavailable reason, whichever is
+most relevant, or
+.Dv NULL
+for a healthy handle.
+.Fn ech_render
+provides pull rendering for engines whose active backend advertises
+.Dv ECH_BACKEND_FEATURE_MANUAL_RENDER
+(including OFFLINE and compatible custom backends).
 .Pp
 Status values of type
 .Vt ech_engine_status
@@ -267,9 +334,15 @@ Feature bits are
 .Dv ECH_BACKEND_FEATURE_REALTIME ,
 .Dv ECH_BACKEND_FEATURE_DEVICE_SELECTION ,
 .Dv ECH_BACKEND_FEATURE_HOTPLUG ,
+.Dv ECH_BACKEND_FEATURE_RENDERER_INFO ,
 and
-.Dv ECH_BACKEND_FEATURE_RENDERER_INFO .
+.Dv ECH_BACKEND_FEATURE_MANUAL_RENDER .
 Silent and fallback handles report features 0.
+The offline backend reports
+.Dv ECH_BACKEND_FEATURE_OFFLINE ,
+.Dv ECH_BACKEND_FEATURE_RENDERER_INFO ,
+and
+.Dv ECH_BACKEND_FEATURE_MANUAL_RENDER .
 .Pp
 On a silent or fallback handle,
 .Fn ech_play
@@ -281,7 +354,8 @@ and
 perform validation and return
 .Dv ECH_OK
 as no-ops;
-.Fn ech_post_render_event
+.Fn ech_post_render_event ,
+.Fn ech_render ,
 and
 .Fn ech_offline_render
 return
@@ -296,14 +370,15 @@ If a renderer's
 .Va process
 callback returns nonzero, the engine latches
 .Dv ECH_STATUS_RENDERER_FAILED ,
+publishes a new capability snapshot whose
+.Va unavailable_reason
+is
+.Dq "renderer: process failed" ,
 sets
 .Fn ech_renderer_error
-and
-.Va unavailable_reason
-to
-.Dq "renderer: process failed" ,
-zeroes the current and subsequent output blocks, and rejects further commands
-and events.
+to the same text, zeroes the current and subsequent output blocks, and rejects
+further commands and events. Capability publication uses release/acquire
+ordering so readers observe a consistent snapshot.
 .Sh BACKENDS
 The public backend seam in
 .Vt echeia_backend.h
@@ -356,13 +431,13 @@ Built-in priorities are PipeWire 30, WASAPI 30, CoreAudio 30, ALSA 20, and
 OFFLINE 0 (explicit only). Backends unavailable on the target or disabled at
 build time expose no ops and report a not-compiled error when requested
 explicitly.
-.Sh RENDERER ABI VERSION 2
+.Sh RENDERER ABI VERSION 3
 .Vt ech_renderer
 descriptors require
 .Va abi_version
 equal to
 .Dv ECH_RENDERER_ABI_VERSION
-(2), a name, initial opaque
+(3), a name, initial opaque
 .Va state ,
 and non-null
 .Va init ,
@@ -393,7 +468,9 @@ to that format,
 to 2, and
 .Va caps
 using only
-.Dv ECH_RENDERER_CAP_PCM_SOURCES .
+.Dv ECH_RENDERER_CAP_PCM_SOURCES
+and
+.Dv ECH_RENDERER_CAP_OUTPUT_GUARDED .
 Any other value causes creation to fail with an unsupported format/info error
 and invokes
 .Fn shutdown
@@ -444,7 +521,7 @@ Renderer events are
 .Vt ech_render_event
 values with payloads up to
 .Dv ECH_RENDER_EVENT_PAYLOAD_MAX
-(128) bytes.
+(80) bytes.
 Core event types are
 .Dv ECH_RENDER_EVENT_PLAY ,
 .Dv ECH_RENDER_EVENT_STOP ,
@@ -480,11 +557,15 @@ returns its current value and may be called from any thread; otherwise it
 returns 0.
 The default renderer reports voices rejected by its voice table.
 .Pp
-The transport applies the final output guard after each rendered chunk:
-non-finite samples become 0, subnormal samples flush to 0, and samples are
-clamped to the
+By default the transport applies the final output guard after each rendered
+chunk: non-finite samples become 0, subnormal samples flush to 0, and samples
+are clamped to the
 .Dv [-1, 1]
 range.
+A renderer that advertises
+.Dv ECH_RENDERER_CAP_OUTPUT_GUARDED
+promises to perform equivalent sanitization itself, and the transport skips
+its redundant second pass. The built-in default renderer advertises this bit.
 Renderer callbacks are real-time safe and must not allocate, lock, perform I/O
 or logging, or do unbounded work.
 .Fn ech_renderer_info_get ,
@@ -492,26 +573,45 @@ or logging, or do unbounded work.
 and
 .Fn ech_renderer_error
 report diagnostics for the active renderer.
-.Sh OFFLINE RENDERING
-.Fn ech_offline_render
-is valid only for an engine using
-.Dv ECH_BACKEND_OFFLINE
-with status
-.Dv ECH_STATUS_INITIALIZED .
-It renders interleaved stereo float32 samples into
+.Sh MANUAL AND OFFLINE RENDERING
+.Fn ech_render
+renders interleaved stereo float32 samples into
 .Fa out
 for
 .Fa frames
 frames; frames must not exceed
-.Dv ECH_MAX_RENDER_FRAMES .
-A zero-frame call drains events without moving the timeline.
-It never allocates, must not run concurrently with
+.Dv ECH_MAX_RENDER_FRAMES
+and
+.Fa out
+may be
+.Dv NULL
+only when
+.Fa frames
+is 0.
+It is available for any active engine whose backend advertises
+.Dv ECH_BACKEND_FEATURE_MANUAL_RENDER .
+A zero-frame call drains one bounded event batch
+.Pq up to 64 events
+without moving the timeline.
+It never allocates, must not run concurrently with another render or
 .Fn ech_destroy ,
 and returns
 .Dv ECH_OK ,
 .Dv ECH_ERR_INVALID ,
 or
 .Dv ECH_ERR_UNSUPPORTED .
+.Pp
+.Fn ech_offline_render
+is a compatibility wrapper valid only for an engine using
+.Dv ECH_BACKEND_OFFLINE
+with status
+.Dv ECH_STATUS_INITIALIZED .
+It requires non-null
+.Fa out
+even when
+.Fa frames
+is 0 and otherwise delegates to
+.Fn ech_render .
 .Sh LISTENER, GAIN, AND COORDINATES
 Positions and directions use
 .Vt ech_vec3 .
@@ -541,7 +641,11 @@ and pre-decoded interleaved float32
 .Vt ech_pcm
 with one or two channels, a sample rate in the supported range, nonzero
 frames, finite gain and positive pitch, and sanitized distance/loop bounds.
-It enqueues
+The referenced
+.Vt ech_pcm
+buffer is caller-owned: it must remain valid and unmodified until the voice
+finishes, is stopped, or the engine is destroyed.
+The call enqueues
 .Dv ECH_RENDER_EVENT_PLAY
 and returns a monotonic nonzero
 .Vt ech_voice
@@ -568,9 +672,45 @@ according to
 and
 .Dv ECH_UPDATE_PITCH ;
 priority is fixed at play time.
+.Fn ech_set_voice_position ,
+.Fn ech_set_voice_gain ,
+and
+.Fn ech_set_voice_pitch
+are convenience wrappers for single-field updates.
 Loop regions must contain at least two valid frames.
 The built-in renderer performs linear resampling, priority-based voice
 stealing, distance attenuation, and binaural panning.
+.Sh SIMPLE FACADE
+.Vt echeia_simple.h
+provides an optional process-wide single-engine facade for applications that
+do not need multiple engines or custom configuration.
+.Fn ech_init
+creates the shared engine with
+.Fn ech_config_default
+and
+.Dv ECH_BACKEND_AUTO
+if none exists and returns
+.Dv ECH_OK
+or
+.Dv ECH_ERR_INVALID
+on creation failure;
+.Fn ech_shutdown
+destroys it.
+.Fn ech_global
+returns the shared handle or
+.Dv NULL .
+.Fn ech_play_simple
+plays a PCM buffer with default descriptor fields on the shared engine.
+.Fn ech_stop_simple
+and
+.Fn ech_stop_all_simple
+forward stop commands.
+.Fn ech_simple_error
+returns a stable diagnostic for the most recent facade failure or
+.Dv NULL .
+Concurrent init and shutdown calls are serialized, and the facade never
+allocates on the audio thread.
+.Pp
 .Sh RETURN VALUES
 Most functions return
 .Dv ECH_OK ,
@@ -586,12 +726,16 @@ and
 .Fn ech_backend_register
 write diagnostics when supplied.
 .Sh THREADING
-All persistent allocation occurs during creation. Renderer
+All persistent allocation, including the event ring and drain buffer of
+.Fa event_capacity
+and 64 events respectively, occurs during creation. Renderer
 .Va process
 and backend realtime callbacks run on audio threads and are allocation-free.
 Producer commands, listener publication, and renderer event posting are
-single-producer unless documented otherwise. Master gain and renderer stats
-access may occur from any thread.
+single-producer unless documented otherwise. Master gain is published through
+an atomic integer bit pattern and renderer stats access may occur from any
+thread. Capability snapshots are published atomically; previously returned
+snapshot pointers remain immutable and valid until destroy.
 .Fn ech_destroy
 must not run concurrently with renderer or backend callbacks.
 .Sh SEE ALSO

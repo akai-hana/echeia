@@ -20,9 +20,9 @@ fn makeOffline(comptime max_voices: u32) !*echeia.Engine {
 
 test "version constants and defaults mirror echeia.h" {
     try std.testing.expectEqual(@as(u32, 3), echeia.version_major);
-    try std.testing.expectEqual(@as(u32, 0), echeia.version_minor);
-    try std.testing.expectEqual(@as(u32, 1), echeia.version_patch);
-    try std.testing.expectEqualStrings("3.0.1", echeia.version_string);
+    try std.testing.expectEqual(@as(u32, 1), echeia.version_minor);
+    try std.testing.expectEqual(@as(u32, 0), echeia.version_patch);
+    try std.testing.expectEqualStrings("3.1.0", echeia.version_string);
     try std.testing.expectEqual(build_options.has_default_renderer, echeia.has_default_renderer);
 
     try std.testing.expectEqual(@as(echeia.Backend, 0), echeia.backend_none);
@@ -44,7 +44,10 @@ test "version constants and defaults mirror echeia.h" {
     try std.testing.expectEqual(@as(u32, 4), echeia.feature_device_selection);
     try std.testing.expectEqual(@as(u32, 8), echeia.feature_hotplug);
     try std.testing.expectEqual(@as(u32, 16), echeia.feature_renderer_info);
-    try std.testing.expectEqual(@as(u32, 2), echeia.renderer_abi_version);
+    try std.testing.expectEqual(@as(u32, 32), echeia.feature_manual_render);
+    try std.testing.expectEqual(@as(u32, 3), echeia.renderer_abi_version);
+    try std.testing.expectEqual(@as(u32, 80), echeia.render_event_payload_max);
+    try std.testing.expectEqual(@as(u32, 2), echeia.renderer_cap_output_guarded);
     try std.testing.expectEqual(@as(u32, 1), echeia.render_format_f32_interleaved);
 
     try std.testing.expectEqual(@as(u32, 1), echeia.update_position);
@@ -58,6 +61,7 @@ test "version constants and defaults mirror echeia.h" {
     try std.testing.expectEqual(@as(u32, 48000), cfg.sample_rate);
     try std.testing.expectEqual(@as(u32, 256), cfg.buffer_frames);
     try std.testing.expectEqual(@as(u32, 64), cfg.max_voices);
+    try std.testing.expectEqual(@as(u32, 512), cfg.event_capacity);
 
     const desc = echeia.defaultPlayDesc();
     try std.testing.expect(desc.pcm == null);
@@ -192,7 +196,10 @@ test "offline engine renders an immediate mono impulse and reports capabilities"
     try std.testing.expectEqual(@as(u32, 48000), caps.effective_sample_rate);
     try std.testing.expectEqual(@as(u32, 256), caps.effective_buffer_frames);
     try std.testing.expectEqual(@as(u32, 4), caps.max_voices);
-    try std.testing.expectEqual(echeia.feature_offline | echeia.feature_renderer_info, caps.features);
+    try std.testing.expectEqual(
+        echeia.feature_offline | echeia.feature_renderer_info | echeia.feature_manual_render,
+        caps.features,
+    );
     try std.testing.expect(echeia.nowNs() > 0);
 
     const impulse = [_]f32{1.0};

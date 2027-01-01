@@ -5,7 +5,8 @@
 
 #include "echeia_internal.h"
 
-#define ECH_ITD_DELAY_FRAMES 256u
+/* Covers the maximum 0.65 ms interaural delay at 192 kHz (125 frames). */
+#define ECH_ITD_DELAY_FRAMES 128u
 #define ECH_ITD_MASK (ECH_ITD_DELAY_FRAMES - 1u)
 #define ECH_CONTROL_SMOOTH_SECONDS 0.005
 #define ECH_STOP_FADE_SECONDS 0.002
@@ -104,6 +105,8 @@ typedef struct ech_voice_slot {
     float max_distance;
 
     int spatial_initialized;
+    int spatial_has_basis;
+    ech_listener_basis spatial_basis;
     ech_ramp spatial_ctl[ECH_SPATIAL_CONTROL_COUNT];
 
     float itd_line[ECH_ITD_DELAY_FRAMES];
@@ -119,18 +122,21 @@ typedef struct ech_default_state {
     uint64_t start_order;
     ech_voice_slot *voices;
     _Atomic uint64_t dropped_voices;
+    int listener_basis_valid;
+    ech_listener listener_snapshot;
+    ech_listener_basis listener_basis;
 } ech_default_state;
 
-ech_voice_slot *ech_voice_table_acquire(ech_voice_slot *voices,
+ECH_INTERNAL_API ech_voice_slot *ech_voice_table_acquire(ech_voice_slot *voices,
                                         uint32_t max_voices,
                                         uint32_t priority);
 
-void ech_mix_voice(ech_default_state *state, ech_voice_slot *voice,
+ECH_INTERNAL_API void ech_mix_voice(ech_default_state *state, ech_voice_slot *voice,
                    const ech_listener_basis *basis, float *out,
                    uint32_t frames, uint32_t start_frame);
 
-void ech_master_process(float *out, uint32_t frames, float master_gain);
+ECH_INTERNAL_API void ech_master_process(float *out, uint32_t frames, float master_gain);
 
-const ech_renderer *ech_default_renderer_descriptor(void);
+ECH_INTERNAL_API const ech_renderer *ech_default_renderer_descriptor(void);
 
 #endif /* ECHEIA_DEFAULT_INTERNAL_H */

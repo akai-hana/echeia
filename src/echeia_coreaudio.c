@@ -295,6 +295,68 @@ static void ca_release(ech_coreaudio_state *st) {
     free(st);
 }
 
+static int ca_query_device_caps(AudioDeviceID device_id, uint32_t *rate_out,
+                                uint32_t *frames_out, char *err,
+                                size_t err_cap) {
+    AudioObjectPropertyAddress address;
+    memset(&address, 0, sizeof(address));
+    address.mSelector = kAudioDevicePropertyNominalSampleRate;
+    address.mScope = kAudioObjectPropertyScopeGlobal;
+    address.mElement = 0;
+    Float64 nominal_rate = 0.0;
+    UInt32 size = (UInt32)sizeof(nominal_rate);
+    OSStatus status = AudioObjectGetPropertyData(
+        device_id, &address, 0, NULL, &size, &nominal_rate);
+    if (status != noErr) {
+        ca_error(err, err_cap, "AudioObjectGetPropertyData(NominalSampleRate)",
+                 status);
+        return -1;
+    }
+    if (!(nominal_rate >= (Float64)ECH_MIN_SAMPLE_RATE &&
+          nominal_rate <= (Float64)ECH_MAX_SAMPLE_RATE)) {
+        if (err && err_cap) {
+            snprintf(err, err_cap,
+                     "coreaudio: unsupported device sample rate %.1f",
+                     (double)nominal_rate);
+        }
+        return -1;
+    }
+    const uint32_t rate = (uint32_t)(nominal_rate + 0.5);
+    if (rate < ECH_MIN_SAMPLE_RATE || rate > ECH_MAX_SAMPLE_RATE) {
+        if (err && err_cap) {
+            snprintf(err, err_cap,
+                     "coreaudio: unsupported device sample rate %.1f",
+                     (double)nominal_rate);
+        }
+        return -1;
+    }
+
+    memset(&address, 0, sizeof(address));
+    address.mSelector = kAudioDevicePropertyBufferFrameSize;
+    address.mScope = kAudioObjectPropertyScopeGlobal;
+    address.mElement = 0;
+    UInt32 buffer_frames = 0;
+    size = (UInt32)sizeof(buffer_frames);
+    status = AudioObjectGetPropertyData(device_id, &address, 0, NULL, &size,
+                                        &buffer_frames);
+    if (status != noErr) {
+        ca_error(err, err_cap,
+                 "AudioObjectGetPropertyData(BufferFrameSize)", status);
+        return -1;
+    }
+    if (buffer_frames == 0 || buffer_frames > ECH_MAX_RENDER_FRAMES) {
+        if (err && err_cap) {
+            snprintf(err, err_cap,
+                     "coreaudio: invalid device buffer frame size %u",
+                     (unsigned)buffer_frames);
+        }
+        return -1;
+    }
+    *rate_out = rate;
+    *frames_out = buffer_frames;
+    return 0;
+}
+
 static int ca_prepare(const ech_backend_config *config,
                       const ech_backend_host *host, ech_backend_caps *caps,
                       void **state_out, char *err, size_t err_cap) {
@@ -327,6 +389,49 @@ static int ca_prepare(const ech_backend_config *config,
     st->timebase_denom = timebase.denom;
 
     const int explicit_device = config->device && config->device[0];
+    AudioDeviceID device_id = kAudioObjectUnknown;
+    if (explicit_device) {
+        errno = 0;
+        char *end = NULL;
+        const char *device_text = config->device;
+        const unsigned long parsed =
+            (device_text[0] >= '0' && device_text[0] <= '9')
+                ? strtoul(device_text, &end, 10)
+                : 0;
+        if (device_text[0] < '0' || device_text[0] > '9' || errno == ERANGE ||
+            !end || end == device_text || *end != '\0' ||
+            parsed > (unsigned long)UINT32_MAX) {
+            if (err && err_cap) {
+                snprintf(err, err_cap,
+                         "coreaudio: device must be a numeric AudioDeviceID");
+            }
+            goto fail;
+        }
+        device_id = (AudioDeviceID)parsed;
+    } else {
+        AudioObjectPropertyAddress address;
+        memset(&address, 0, sizeof(address));
+        address.mSelector = kAudioHardwarePropertyDefaultOutputDevice;
+        address.mScope = kAudioObjectPropertyScopeGlobal;
+        address.mElement = 0;
+        UInt32 size = (UInt32)sizeof(device_id);
+        const OSStatus status = AudioObjectGetPropertyData(
+            kAudioObjectSystemObject, &address, 0, NULL, &size, &device_id);
+        if (status != noErr || device_id == kAudioObjectUnknown) {
+            ca_error(err, err_cap,
+                     "AudioObjectGetPropertyData(DefaultOutputDevice)",
+                     status != noErr ? status : -1);
+            goto fail;
+        }
+    }
+
+    uint32_t actual_rate = 0;
+    uint32_t actual_buffer_frames = 0;
+    if (ca_query_device_caps(device_id, &actual_rate, &actual_buffer_frames,
+                             err, err_cap) != 0) {
+        goto fail;
+    }
+    st->sample_rate = actual_rate;
 
     AudioComponentDescription desc;
     memset(&desc, 0, sizeof(desc));
@@ -352,26 +457,9 @@ static int ca_prepare(const ech_backend_config *config,
     }
 
     if (explicit_device) {
-        errno = 0;
-        char *end = NULL;
-        const char *device_text = config->device;
-        const unsigned long parsed =
-            (device_text[0] >= '0' && device_text[0] <= '9')
-                ? strtoul(device_text, &end, 10)
-                : 0;
-        if (device_text[0] < '0' || device_text[0] > '9' || errno == ERANGE ||
-            !end || end == device_text || *end != '\0' ||
-            parsed > (unsigned long)UINT32_MAX) {
-            if (err && err_cap) {
-                snprintf(err, err_cap,
-                         "coreaudio: device must be a numeric AudioDeviceID");
-            }
-            goto fail;
-        }
-        AudioDeviceID dev_id = (AudioDeviceID)parsed;
         status = AudioUnitSetProperty(
             st->unit, kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global, 0, &dev_id, sizeof(dev_id));
+            kAudioUnitScope_Global, 0, &device_id, sizeof(device_id));
         if (status != noErr) {
             ca_error(err, err_cap,
                      "AudioUnitSetProperty(CurrentDevice)", status);
@@ -381,7 +469,7 @@ static int ca_prepare(const ech_backend_config *config,
 
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
-    fmt.mSampleRate = config->sample_rate;
+    fmt.mSampleRate = (Float64)actual_rate;
     fmt.mFormatID = kAudioFormatLinearPCM;
     fmt.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
     fmt.mBitsPerChannel = 32;
@@ -443,8 +531,8 @@ static int ca_prepare(const ech_backend_config *config,
         }
     }
 
-    caps->sample_rate = config->sample_rate;
-    caps->buffer_frames = config->buffer_frames;
+    caps->sample_rate = actual_rate;
+    caps->buffer_frames = actual_buffer_frames;
     *state_out = st;
     return 0;
 

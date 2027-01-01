@@ -152,9 +152,27 @@ static void spatial_smooth_targets(ech_voice_slot *voice,
     }
 }
 
+static int vec3_equal(ech_vec3 a, ech_vec3 b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+static int basis_equal(const ech_listener_basis *a,
+                       const ech_listener_basis *b) {
+    return vec3_equal(a->position, b->position) &&
+           vec3_equal(a->forward, b->forward) && vec3_equal(a->up, b->up) &&
+           vec3_equal(a->right, b->right);
+}
+
 static void mix_voice_spatial_setup(ech_voice_slot *voice,
                                     const ech_listener_basis *basis,
                                     uint32_t rate) {
+    if (voice->spatial_has_basis &&
+        basis_equal(&voice->spatial_basis, basis)) {
+        return;
+    }
+    voice->spatial_basis = *basis;
+    voice->spatial_has_basis = 1;
+
     spatial_projection projection;
     spatial_project(voice, basis, &projection);
 
@@ -209,11 +227,10 @@ static void normalize_voice_cursor(ech_voice_slot *voice) {
     if (voice->cursor < 0.0) voice->cursor = 0.0;
 }
 
-static float voice_advance_pitch(ech_voice_slot *voice, const ech_pcm *pcm,
-                                 uint32_t rate) {
+static float voice_advance_pitch(ech_voice_slot *voice, double rate_ratio) {
     ech_ramp_advance(&voice->pitch);
-    const float step = (float)(((double)pcm->sample_rate / (double)rate) *
-                               (double)voice->pitch.current);
+    const float step =
+        (float)(rate_ratio * (double)voice->pitch.current);
     return (step > 0.0f && isfinite(step)) ? step : 0.0f;
 }
 
@@ -349,16 +366,15 @@ void ech_mix_voice(ech_default_state *state, ech_voice_slot *voice,
     if (voice->spatial && pcm->channels == 1) {
         shelf_coeff = lp_coeff_for_cutoff(ECH_SHELF_CUTOFF_HZ, rate);
     }
+    const double rate_ratio =
+        (double)pcm->sample_rate / (double)rate;
 
-    bool finished = false;
-    for (uint32_t frame = start_frame; frame < frames; ++frame) {
-        if (voice_has_finished(voice, pcm)) {
-            finished = true;
-            break;
-        }
+    bool finished = voice_has_finished(voice, pcm);
+    for (uint32_t frame = start_frame;
+         frame < frames && !finished; ++frame) {
         normalize_voice_cursor(voice);
 
-        const float step = voice_advance_pitch(voice, pcm, rate);
+        const float step = voice_advance_pitch(voice, rate_ratio);
         float sl;
         float sr;
         voice_interpolate(voice, pcm, &sl, &sr);

@@ -35,6 +35,9 @@ const ech_backend_ops *ech_pipewire_backend_factory(void) { return NULL; }
 
 #define ECH_PW_ERROR_CAP 256u
 #define ECH_PW_MAX_AHEAD_NS 60000000000ull
+/* Each timed wait is at most one second; two attempts bound startup to a
+ * short, predictable delay before AUTO can try the next backend. */
+#define ECH_PW_START_ATTEMPTS 2
 
 static uint64_t pw_ticks_to_ns(uint64_t ticks, uint32_t rate_num,
                                uint32_t rate_denom) {
@@ -134,8 +137,9 @@ typedef struct ech_pipewire_state {
     _Atomic int stopping;
     _Atomic int failed;
     _Atomic int active;
+    _Atomic int ready;
+    _Atomic int error_publishing;
     int loop_stopped;
-    int ready;
     char error[ECH_PW_ERROR_CAP];
 
     uint32_t frames;
@@ -173,13 +177,14 @@ static void pw_sanitize_node_name(const char *app, char *out, size_t cap) {
 static void pw_set_error(ech_pipewire_state *st, const char *message) {
     int expected = 0;
     if (!atomic_compare_exchange_strong_explicit(
-            &st->failed, &expected, 1, memory_order_acq_rel,
+            &st->error_publishing, &expected, 1, memory_order_acq_rel,
             memory_order_acquire)) {
         return;
     }
-    st->ready = 0;
     snprintf(st->error, sizeof(st->error), "%s",
              message ? message : "pipewire: stream error");
+    atomic_store_explicit(&st->ready, 0, memory_order_release);
+    atomic_store_explicit(&st->failed, 1, memory_order_release);
     if (atomic_load_explicit(&st->active, memory_order_acquire)) {
         st->host.report_error(st->host.context, st->error);
     }
@@ -195,7 +200,7 @@ static void pw_on_state_changed(void *data, enum pw_stream_state old_state,
     case PW_STREAM_STATE_PAUSED:
     case PW_STREAM_STATE_STREAMING:
         if (!atomic_load_explicit(&st->failed, memory_order_acquire)) {
-            st->ready = 1;
+            atomic_store_explicit(&st->ready, 1, memory_order_release);
             if (st->loop) pw_thread_loop_signal(st->loop, false);
         }
         break;
@@ -319,6 +324,8 @@ static int pw_prepare(const ech_backend_config *config,
     atomic_init(&st->stopping, 0);
     atomic_init(&st->failed, 0);
     atomic_init(&st->active, 0);
+    atomic_init(&st->ready, 0);
+    atomic_init(&st->error_publishing, 0);
 
     const char *app = config->app_name ? config->app_name : "echeia";
     char node_name[128];
@@ -418,13 +425,13 @@ static int pw_prepare(const ech_backend_config *config,
     }
 
     for (int attempt = 0;
-         attempt < 10 &&
+         attempt < ECH_PW_START_ATTEMPTS &&
          !atomic_load_explicit(&st->failed, memory_order_acquire) &&
-         !st->ready;
+         !atomic_load_explicit(&st->ready, memory_order_acquire);
          ++attempt) {
         pw_thread_loop_timed_wait(st->loop, 1);
     }
-    if (!st->ready ||
+    if (!atomic_load_explicit(&st->ready, memory_order_acquire) ||
         atomic_load_explicit(&st->failed, memory_order_acquire)) {
         if (!atomic_load_explicit(&st->failed, memory_order_acquire)) {
             pw_set_error(st, "pipewire: timed out waiting for stream state");

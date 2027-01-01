@@ -55,12 +55,10 @@ const ech_backend_ops *ech_offline_backend_factory(void) {
 int ech_offline_render(ech *engine, float *out, uint32_t frames,
                        uint64_t period_start_ns) {
     if (!engine) return ECH_ERR_INVALID;
-    if (engine->caps.backend != ECH_BACKEND_OFFLINE) {
+    if (ech_engine_caps(engine)->backend != ECH_BACKEND_OFFLINE) {
         return ECH_ERR_UNSUPPORTED;
     }
     if (!out) return ECH_ERR_INVALID;
     if (frames > ECH_MAX_RENDER_FRAMES) return ECH_ERR_INVALID;
-    return ech_transport_render(engine, out, frames, period_start_ns) == 0
-               ? ECH_OK
-               : ECH_ERR_UNSUPPORTED;
+    return ech_render(engine, out, frames, period_start_ns);
 }

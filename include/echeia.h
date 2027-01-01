@@ -20,11 +20,30 @@
 #include <stdint.h>
 
 #define ECH_VERSION_MAJOR 3
-#define ECH_VERSION_MINOR 0
-#define ECH_VERSION_PATCH 1
-#define ECH_VERSION_STRING "3.0.1"
+#define ECH_VERSION_MINOR 1
+#define ECH_VERSION_PATCH 0
+#define ECH_VERSION_STRING "3.1.0"
 
-/* Build configuration: 1 when the built-in voice renderer is available. */
+/* Shared-library symbol visibility. Define ECH_STATIC when linking a static
+ * library on Windows; builds of the library itself define
+ * ECH_BUILDING_LIBRARY. The annotation is harmless on other platforms. */
+#if defined(_WIN32)
+#if defined(ECH_STATIC)
+#define ECH_API
+#elif defined(ECH_BUILDING_LIBRARY)
+#define ECH_API __declspec(dllexport)
+#else
+#define ECH_API __declspec(dllimport)
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#define ECH_API __attribute__((visibility("default")))
+#else
+#define ECH_API
+#endif
+
+/* Build configuration: 1 when the built-in voice renderer is available.
+ * Prefer ech_has_default_renderer() at runtime; this macro is only reliable
+ * when the consumer is compiled with the same definition as the library. */
 #ifndef ECH_HAS_DEFAULT_RENDERER
 #define ECH_HAS_DEFAULT_RENDERER 1
 #endif
@@ -35,6 +54,11 @@
 #define ECH_MAX_BUFFER_FRAMES 2048u
 #define ECH_MAX_VOICES_LIMIT 256u
 #define ECH_MAX_RENDER_FRAMES (1u << 20)
+
+/* Per-engine command ring depth. Power of two in this inclusive range. */
+#define ECH_MIN_EVENT_CAPACITY 64u
+#define ECH_MAX_EVENT_CAPACITY 4096u
+#define ECH_DEFAULT_EVENT_CAPACITY 512u
 
 #ifdef __cplusplus
 extern "C" {
@@ -69,6 +93,7 @@ typedef enum ech_engine_status {
 #define ECH_BACKEND_FEATURE_DEVICE_SELECTION (1u << 2)
 #define ECH_BACKEND_FEATURE_HOTPLUG          (1u << 3)
 #define ECH_BACKEND_FEATURE_RENDERER_INFO    (1u << 4)
+#define ECH_BACKEND_FEATURE_MANUAL_RENDER    (1u << 5)
 
 typedef struct ech_capabilities {
     ech_backend backend;             /* selected backend, NONE when silent */
@@ -90,6 +115,7 @@ typedef struct ech_config {
     uint32_t sample_rate;            /* default 48000; [8000, 192000] */
     uint32_t buffer_frames;          /* default 256; [32, 2048] */
     uint32_t max_voices;             /* default 64; [1, 256] */
+    uint32_t event_capacity;         /* default 512; power of two [64, 4096] */
 } ech_config;
 
 typedef struct ech_vec3 {
@@ -103,7 +129,10 @@ typedef struct ech_listener {
 } ech_listener;
 
 typedef struct ech_pcm {
-    const float *samples;            /* interleaved float32, caller-owned */
+    /* Caller-owned interleaved float32 samples. The buffer must remain valid
+     * and unmodified until the voice has finished, has been stopped, or the
+     * engine has been destroyed. Echeia does not copy the sample data. */
+    const float *samples;
     uint32_t frame_count;
     uint32_t sample_rate;
     uint8_t channels;                /* 1 mono or 2 stereo */
@@ -141,8 +170,9 @@ typedef struct ech_voice_update {
 #define ECH_ERR_FULL       (-2)
 #define ECH_ERR_UNSUPPORTED (-3)
 
-ech_config ech_config_default(void);
-ech_play_desc ech_play_desc_default(void);
+ECH_API ech_config ech_config_default(void);
+ECH_API ech_play_desc ech_play_desc_default(void);
+ECH_API int ech_has_default_renderer(void);
 
 /* Creation. On success *err_buffer is an empty string when err_buffer != NULL.
  * On failure returns NULL and writes a stable reason when provided.
@@ -153,50 +183,72 @@ ech_play_desc ech_play_desc_default(void);
  *                        with status FALLBACK and the accumulated reason.
  * ech_create() and ech_create_with_renderer() are wrappers that discard the
  * diagnostic string. ech_create requires the built-in default renderer. */
-ech *ech_create_ex(const ech_config *config, char *err, size_t err_cap);
-ech *ech_create(const ech_config *config);
-void ech_destroy(ech *engine);
+ECH_API ech *ech_create_ex(const ech_config *config, char *err,
+                           size_t err_cap);
+ECH_API ech *ech_create(const ech_config *config);
+ECH_API void ech_destroy(ech *engine);
 
-/* Capability metadata owned by the handle until ech_destroy(). Requested
+/* Capability metadata owned by the handle until ech_destroy(). The returned
+ * pointer is a stable snapshot: a renderer failure publishes a new snapshot,
+ * so callers should not assume the pointer stays identical across a failure,
+ * but pointers previously returned remain valid until destroy(). Requested
  * fields always reflect config; effective fields are authoritative only once
  * an output path has activated (status INITIALIZED), otherwise they are 0.
- * Status and unavailable_reason may transition to ECH_STATUS_RENDERER_FAILED
- * on a renderer process failure; other fields remain stable. All functions
- * below accept NULL safely unless noted. */
-const ech_capabilities *ech_capabilities_get(const ech *engine);
+ * All functions below accept NULL safely unless noted. */
+ECH_API const ech_capabilities *ech_capabilities_get(const ech *engine);
+ECH_API int ech_is_ready(const ech *engine);
 
 /* Monotonic nanoseconds from the platform monotonic clock. */
-uint64_t ech_now_ns(void);
+ECH_API uint64_t ech_now_ns(void);
 
 /* Listener is single-producer; degenerate/non-finite vectors keep the last
  * valid basis. Master gain is callable from any thread and is sanitized at the
  * next block boundary (NaN -> 1, <=0 -> 0, >=8 -> 8). */
-void ech_set_listener(ech *engine, const ech_listener *listener);
-void ech_set_master_gain(ech *engine, float gain);
-float ech_master_gain(const ech *engine);
+ECH_API void ech_set_listener(ech *engine, const ech_listener *listener);
+ECH_API void ech_set_master_gain(ech *engine, float gain);
+ECH_API float ech_master_gain(const ech *engine);
+
+/* Pull rendering. Valid when the active backend advertises
+ * ECH_BACKEND_FEATURE_MANUAL_RENDER (offline and compatible custom backends).
+ * out is interleaved stereo float32 (frames * 2); out may be NULL only when
+ * frames == 0, which drains the bounded event budget without advancing time.
+ * Must not run concurrently with other renders or destroy(). Never allocates.
+ * Returns ECH_OK, ECH_ERR_INVALID, or ECH_ERR_UNSUPPORTED. */
+ECH_API int ech_render(ech *engine, float *out, uint32_t frames,
+                       uint64_t anchor_ns);
 
 /* Built-in voice layer. Play validates descriptors (channels 1/2, finite
  * gain/pitch, sanitized distances/loops) and enqueues a PLAY event; returns a
- * nonzero voice id once enqueued, or 0. Stop/stop_all/update return ECH_OK,
- * ECH_ERR_INVALID, ECH_ERR_FULL, or ECH_ERR_UNSUPPORTED. On a silent/fallback
- * handle these calls are validated no-ops; on an active renderer without
- * ECH_RENDERER_CAP_PCM_SOURCES they return ECH_ERR_UNSUPPORTED. Update fields
- * are sanitized like play; priority is fixed at play time. All are one
- * producer thread. */
-ech_voice ech_play(ech *engine, const ech_play_desc *desc,
-                   uint64_t timestamp_ns);
-int ech_stop(ech *engine, ech_voice voice);
-int ech_stop_all(ech *engine);
-int ech_update_voice(ech *engine, ech_voice voice,
-                     const ech_voice_update *update);
+ * nonzero voice id once enqueued, or 0. ech_play_now() uses timestamp 0
+ * (immediate); ech_play_at() is an explicit alias for ech_play(). Stop,
+ * stop_all, and update return ECH_OK, ECH_ERR_INVALID, ECH_ERR_FULL, or
+ * ECH_ERR_UNSUPPORTED. On a silent/fallback handle these calls are validated
+ * no-ops; on an active renderer without ECH_RENDERER_CAP_PCM_SOURCES they
+ * return ECH_ERR_UNSUPPORTED. Update fields are sanitized like play; priority
+ * is fixed at play time. All are one producer thread. */
+ECH_API ech_voice ech_play(ech *engine, const ech_play_desc *desc,
+                           uint64_t timestamp_ns);
+ECH_API ech_voice ech_play_now(ech *engine, const ech_play_desc *desc);
+ECH_API ech_voice ech_play_at(ech *engine, const ech_play_desc *desc,
+                              uint64_t timestamp_ns);
+ECH_API int ech_stop(ech *engine, ech_voice voice);
+ECH_API int ech_stop_all(ech *engine);
+ECH_API int ech_update_voice(ech *engine, ech_voice voice,
+                             const ech_voice_update *update);
+ECH_API int ech_set_voice_position(ech *engine, ech_voice voice,
+                                   ech_vec3 position);
+ECH_API int ech_set_voice_gain(ech *engine, ech_voice voice, float gain);
+ECH_API int ech_set_voice_pitch(ech *engine, ech_voice voice, float pitch);
 
 /* Event-ring drops and renderer-reported dropped voices (any thread). */
-uint64_t ech_dropped_commands(const ech *engine);
-uint64_t ech_dropped_voices(const ech *engine);
+ECH_API uint64_t ech_dropped_commands(const ech *engine);
+ECH_API uint64_t ech_dropped_voices(const ech *engine);
 
 /* Engine-owned stable error string, or NULL when healthy / deliberately
- * silent. Safe from any thread. */
-const char *ech_backend_error(const ech *engine);
+ * silent. Safe from any thread. ech_last_error() returns the most relevant
+ * error (renderer, backend, or unavailable reason), or NULL when healthy. */
+ECH_API const char *ech_backend_error(const ech *engine);
+ECH_API const char *ech_last_error(const ech *engine);
 
 #ifdef __cplusplus
 }

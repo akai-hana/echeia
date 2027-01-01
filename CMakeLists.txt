@@ -27,6 +27,10 @@ else()
 endif()
 option(ECHEIA_BUILD_TESTS "Build Echeia tests" ${ECHEIA_BUILD_TESTS_DEFAULT})
 option(ECHEIA_BUILD_EXAMPLES "Build Echeia examples" ${ECHEIA_BUILD_TESTS_DEFAULT})
+option(ECHEIA_BUILD_BENCHMARKS "Build Echeia microbenchmarks" OFF)
+option(ECHEIA_BUILD_AMALGAMATION
+    "Generate and test the optional single-file distribution" OFF)
+option(BUILD_SHARED_LIBS "Build Echeia as a shared library" OFF)
 option(ECHEIA_ENABLE_DEFAULT_RENDERER
     "Build the built-in default renderer and voice API" ON)
 
@@ -85,25 +89,33 @@ function(_echeia_detect_linux_backend
     endif()
 endfunction()
 
-set(ECHEIA_SOURCES
+set(ECHEIA_CORE_SOURCES
     src/echeia.c
+    src/echeia_simple.c
     src/echeia_offline.c
+)
+if(ECHEIA_ENABLE_DEFAULT_RENDERER)
+    list(APPEND ECHEIA_CORE_SOURCES
+        src/echeia_mix.c
+        src/echeia_default.c
+    )
+endif()
+set(ECHEIA_BACKEND_SOURCES
     src/echeia_alsa.c
     src/echeia_pipewire.c
     src/echeia_wasapi.c
     src/echeia_coreaudio.c
 )
-if(ECHEIA_ENABLE_DEFAULT_RENDERER)
-    list(APPEND ECHEIA_SOURCES
-        src/echeia_mix.c
-        src/echeia_default.c
-    )
-endif()
+set(ECHEIA_SOURCES ${ECHEIA_CORE_SOURCES} ${ECHEIA_BACKEND_SOURCES})
 
 set(ECHEIA_PC_CFLAGS "")
-if(NOT ECHEIA_ENABLE_DEFAULT_RENDERER)
-    set(ECHEIA_PC_CFLAGS "-DECH_HAS_DEFAULT_RENDERER=0")
+if(NOT BUILD_SHARED_LIBS)
+    string(APPEND ECHEIA_PC_CFLAGS " -DECH_STATIC=1")
 endif()
+if(NOT ECHEIA_ENABLE_DEFAULT_RENDERER)
+    string(APPEND ECHEIA_PC_CFLAGS " -DECH_HAS_DEFAULT_RENDERER=0")
+endif()
+string(STRIP "${ECHEIA_PC_CFLAGS}" ECHEIA_PC_CFLAGS)
 
 set(ECHEIA_PC_REQUIRES_PRIVATE "")
 set(ECHEIA_PC_LIBS_PRIVATE "")
@@ -164,31 +176,58 @@ else()
     endif()
 endif()
 
-add_library(echeia STATIC ${ECHEIA_SOURCES})
-add_library(echeia::echeia ALIAS echeia)
-target_compile_features(echeia PUBLIC c_std_11)
-set_target_properties(echeia PROPERTIES
-    C_STANDARD 11
-    C_STANDARD_REQUIRED YES
-    C_EXTENSIONS NO
-    POSITION_INDEPENDENT_CODE ON
-)
-target_include_directories(echeia PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-)
-if(ECHEIA_ENABLE_DEFAULT_RENDERER)
-    target_compile_definitions(echeia PUBLIC ECH_HAS_DEFAULT_RENDERER=1)
-else()
-    target_compile_definitions(echeia PUBLIC ECH_HAS_DEFAULT_RENDERER=0)
-endif()
-if(MSVC)
-    target_compile_options(echeia PRIVATE /W4)
-    if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
-        target_compile_options(echeia PRIVATE /experimental:c11atomics)
+function(_echeia_configure_library target)
+    target_compile_features(${target} PUBLIC c_std_11)
+    set_target_properties(${target} PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED YES
+        C_EXTENSIONS NO
+        POSITION_INDEPENDENT_CODE ON
+        C_VISIBILITY_PRESET hidden
+    )
+    if(BUILD_SHARED_LIBS)
+        target_compile_definitions(${target} PRIVATE ECH_BUILDING_LIBRARY=1)
+    else()
+        target_compile_definitions(${target} PUBLIC ECH_STATIC=1)
     endif()
-else()
-    target_compile_options(echeia PRIVATE -Wall -Wextra -Wpedantic)
+    target_include_directories(${target} PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    )
+    if(ECHEIA_ENABLE_DEFAULT_RENDERER)
+        target_compile_definitions(${target} PUBLIC ECH_HAS_DEFAULT_RENDERER=1)
+    else()
+        target_compile_definitions(${target} PUBLIC ECH_HAS_DEFAULT_RENDERER=0)
+    endif()
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4)
+        if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+            target_compile_options(${target} PRIVATE /experimental:c11atomics)
+        endif()
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endfunction()
+
+add_library(echeia ${ECHEIA_SOURCES})
+add_library(echeia::echeia ALIAS echeia)
+_echeia_configure_library(echeia)
+if(BUILD_SHARED_LIBS AND ECHEIA_BUILD_TESTS)
+    target_compile_definitions(echeia PRIVATE ECH_INTERNAL_VISIBLE=1)
+endif()
+
+add_library(echeia_core ${ECHEIA_CORE_SOURCES})
+add_library(echeia::core ALIAS echeia_core)
+_echeia_configure_library(echeia_core)
+set_target_properties(echeia_core PROPERTIES
+    OUTPUT_NAME echeia_core
+    EXPORT_NAME core
+)
+if(UNIX)
+    target_link_libraries(echeia_core PUBLIC m)
+endif()
+if(APPLE AND TARGET Threads::Threads)
+    target_link_libraries(echeia_core PUBLIC Threads::Threads)
 endif()
 
 if(WIN32)
@@ -240,6 +279,14 @@ string(JOIN " " ECHEIA_PC_REQUIRES_PRIVATE_STRING
     ${ECHEIA_PC_REQUIRES_PRIVATE})
 configure_file(echeia.pc.in echeia.pc @ONLY)
 
+set(ECHEIA_CORE_PC_CFLAGS "${ECHEIA_PC_CFLAGS}")
+if(UNIX)
+    set(ECHEIA_CORE_PC_LIBS_PRIVATE "-lm")
+else()
+    set(ECHEIA_CORE_PC_LIBS_PRIVATE "")
+endif()
+configure_file(echeia_core.pc.in echeia_core.pc @ONLY)
+
 set(ECHEIA_CMAKE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/echeia")
 set(ECHEIA_CMAKE_CONFIG "${CMAKE_CURRENT_BINARY_DIR}/echeiaConfig.cmake")
 set(ECHEIA_CMAKE_VERSION "${CMAKE_CURRENT_BINARY_DIR}/echeiaConfigVersion.cmake")
@@ -259,14 +306,17 @@ write_basic_package_version_file(
     COMPATIBILITY "${ECHEIA_CMAKE_COMPATIBILITY}"
 )
 
-install(TARGETS echeia EXPORT echeiaTargets
+install(TARGETS echeia echeia_core EXPORT echeiaTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES
     include/echeia.h
     include/echeia_renderer.h
     include/echeia_offline.h
     include/echeia_backend.h
+    include/echeia_simple.h
     include/echeia_all.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES LICENSE README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
@@ -281,9 +331,129 @@ install(FILES
     "${ECHEIA_CMAKE_VERSION}"
     DESTINATION "${ECHEIA_CMAKE_INSTALL_DIR}"
 )
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/echeia.pc"
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/echeia.pc"
+    "${CMAKE_CURRENT_BINARY_DIR}/echeia_core.pc"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
 )
+
+if(ECHEIA_BUILD_AMALGAMATION)
+    set(ECHEIA_AMALGAMATION_DIR
+        "${CMAKE_CURRENT_BINARY_DIR}/amalgamation")
+    set(ECHEIA_AMALGAMATION_HEADER
+        "${ECHEIA_AMALGAMATION_DIR}/echeia.h")
+    set(ECHEIA_AMALGAMATION_SOURCE
+        "${ECHEIA_AMALGAMATION_DIR}/echeia.c")
+    add_custom_command(
+        OUTPUT "${ECHEIA_AMALGAMATION_HEADER}" "${ECHEIA_AMALGAMATION_SOURCE}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DOUTPUT_DIR=${ECHEIA_AMALGAMATION_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/amalgamate.cmake"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/amalgamate.cmake"
+            include/echeia.h
+            include/echeia_renderer.h
+            include/echeia_offline.h
+            include/echeia_backend.h
+            include/echeia_simple.h
+            src/echeia_internal.h
+            src/echeia_default_internal.h
+            src/echeia.c
+            src/echeia_simple.c
+            src/echeia_offline.c
+            src/echeia_alsa.c
+            src/echeia_pipewire.c
+            src/echeia_wasapi.c
+            src/echeia_coreaudio.c
+            src/echeia_mix.c
+            src/echeia_default.c
+        COMMENT "Generating amalgamated echeia.h and echeia.c"
+        VERBATIM
+    )
+    add_custom_target(echeia_amalgamate
+        DEPENDS "${ECHEIA_AMALGAMATION_HEADER}" "${ECHEIA_AMALGAMATION_SOURCE}")
+    file(MAKE_DIRECTORY "${ECHEIA_AMALGAMATION_DIR}")
+    add_library(echeia_amalgamated STATIC
+        "${ECHEIA_AMALGAMATION_SOURCE}"
+        "${ECHEIA_AMALGAMATION_HEADER}")
+    add_dependencies(echeia_amalgamated echeia_amalgamate)
+    target_include_directories(echeia_amalgamated PRIVATE
+        "${ECHEIA_AMALGAMATION_DIR}")
+    target_compile_features(echeia_amalgamated PUBLIC c_std_11)
+    set_target_properties(echeia_amalgamated PROPERTIES
+        C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+    if(BUILD_SHARED_LIBS)
+        target_compile_definitions(echeia_amalgamated PRIVATE
+            ECH_BUILDING_LIBRARY=1)
+    else()
+        target_compile_definitions(echeia_amalgamated PUBLIC ECH_STATIC=1)
+    endif()
+    if(ECHEIA_ENABLE_DEFAULT_RENDERER)
+        target_compile_definitions(echeia_amalgamated PRIVATE
+            ECH_HAS_DEFAULT_RENDERER=1)
+    else()
+        target_compile_definitions(echeia_amalgamated PRIVATE
+            ECH_HAS_DEFAULT_RENDERER=0)
+    endif()
+    if(MSVC)
+        target_compile_options(echeia_amalgamated PRIVATE /W4)
+        if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+            target_compile_options(echeia_amalgamated PRIVATE
+                /experimental:c11atomics)
+        endif()
+    else()
+        target_compile_options(echeia_amalgamated PRIVATE
+            -Wall -Wextra -Wpedantic)
+    endif()
+    if(WIN32)
+        target_compile_definitions(echeia_amalgamated PRIVATE
+            ECHEIA_HAS_WASAPI=1)
+        target_link_libraries(echeia_amalgamated PUBLIC ole32 oleaut32 uuid)
+    elseif(APPLE)
+        target_compile_definitions(echeia_amalgamated PRIVATE
+            ECHEIA_HAS_COREAUDIO=1)
+        target_link_libraries(echeia_amalgamated PUBLIC
+            "-framework AudioToolbox"
+            "-framework CoreAudio"
+            "-framework CoreFoundation")
+    else()
+        target_link_libraries(echeia_amalgamated PUBLIC m)
+        if(ECHEIA_BUILT_PIPEWIRE)
+            target_compile_definitions(echeia_amalgamated PRIVATE
+                ECHEIA_HAS_PIPEWIRE=1)
+            target_link_libraries(echeia_amalgamated PUBLIC
+                PkgConfig::PIPEWIRE)
+        endif()
+        if(ECHEIA_BUILT_ALSA)
+            target_compile_definitions(echeia_amalgamated PRIVATE
+                ECHEIA_HAS_ALSA=1)
+            target_link_libraries(echeia_amalgamated PUBLIC PkgConfig::ALSA)
+        endif()
+    endif()
+    file(WRITE "${ECHEIA_AMALGAMATION_DIR}/smoke.c"
+        "#include \"echeia.h\"\n"
+        "int main(void) {\n"
+        "    if (ech_has_default_renderer() != (ECH_TEST_DEFAULT_RENDERER))"
+        " return 1;\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    add_executable(echeia_amalgamation_smoke
+        "${ECHEIA_AMALGAMATION_DIR}/smoke.c")
+    add_dependencies(echeia_amalgamation_smoke echeia_amalgamate)
+    target_include_directories(echeia_amalgamation_smoke PRIVATE
+        "${ECHEIA_AMALGAMATION_DIR}")
+    if(ECHEIA_ENABLE_DEFAULT_RENDERER)
+        target_compile_definitions(echeia_amalgamation_smoke PRIVATE
+            ECH_TEST_DEFAULT_RENDERER=1)
+    else()
+        target_compile_definitions(echeia_amalgamation_smoke PRIVATE
+            ECH_TEST_DEFAULT_RENDERER=0)
+    endif()
+    target_link_libraries(echeia_amalgamation_smoke PRIVATE
+        echeia_amalgamated)
+endif()
 
 if(ECHEIA_BUILD_EXAMPLES)
     add_executable(echeia_custom_renderer_example examples/custom_renderer.c)
@@ -293,6 +463,26 @@ if(ECHEIA_BUILD_EXAMPLES)
     else()
         target_compile_options(echeia_custom_renderer_example PRIVATE
             -Wall -Wextra -Wpedantic)
+    endif()
+    if(ECHEIA_ENABLE_DEFAULT_RENDERER)
+        add_executable(echeia_quickstart_example examples/quickstart.c)
+        target_link_libraries(echeia_quickstart_example PRIVATE echeia)
+        if(MSVC)
+            target_compile_options(echeia_quickstart_example PRIVATE /W4)
+        else()
+            target_compile_options(echeia_quickstart_example PRIVATE
+                -Wall -Wextra -Wpedantic)
+        endif()
+    endif()
+endif()
+
+if(ECHEIA_BUILD_BENCHMARKS)
+    add_executable(echeia_bench benchmarks/bench_echeia.c)
+    target_link_libraries(echeia_bench PRIVATE echeia)
+    if(MSVC)
+        target_compile_options(echeia_bench PRIVATE /W4)
+    else()
+        target_compile_options(echeia_bench PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endif()
 
@@ -336,6 +526,10 @@ if(ECHEIA_BUILD_TESTS)
         add_test(NAME custom_renderer_example
             COMMAND echeia_custom_renderer_example)
     endif()
+    if(TARGET echeia_quickstart_example)
+        add_test(NAME quickstart_example
+            COMMAND echeia_quickstart_example)
+    endif()
     add_test(NAME version_consistency
         COMMAND "${CMAKE_COMMAND}"
             "-DEXPECTED_VERSION=${PROJECT_VERSION}"
@@ -347,6 +541,15 @@ if(ECHEIA_BUILD_TESTS)
             "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_docs.cmake"
     )
+    add_test(NAME build_inventory_sync
+        COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_build_sync.cmake"
+    )
+    if(TARGET echeia_amalgamation_smoke)
+        add_test(NAME amalgamation_smoke
+            COMMAND echeia_amalgamation_smoke)
+    endif()
     add_test(NAME header_self_containment
         COMMAND "${CMAKE_COMMAND}"
             "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"

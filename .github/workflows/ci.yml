@@ -55,6 +55,24 @@ jobs:
             -DECHEIA_ENABLE_PIPEWIRE=OFF -DECHEIA_ENABLE_ALSA=OFF
           cmake --build build-custom --parallel
           ctest --test-dir build-custom --output-on-failure
+      - name: Build shared libraries
+        run: |
+          cmake -S . -B build-shared -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DECHEIA_ENABLE_PIPEWIRE=OFF -DECHEIA_ENABLE_ALSA=OFF
+          cmake --build build-shared --parallel
+          ctest --test-dir build-shared --output-on-failure
+      - name: Build optional single-file amalgamation
+        run: |
+          cmake -S . -B build-amalgamated -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DECHEIA_BUILD_AMALGAMATION=ON \
+            -DECHEIA_ENABLE_PIPEWIRE=OFF -DECHEIA_ENABLE_ALSA=OFF
+          cmake --build build-amalgamated --parallel
+          ctest --test-dir build-amalgamated --output-on-failure
 
   linux-default-renderer-off:
     name: Linux installed custom renderer (default renderer OFF)
@@ -135,6 +153,29 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
 
+  linux-tsan:
+    name: Linux Clang TSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libpipewire-0.3-dev libasound2-dev mandoc
+      - name: Configure
+        run: |
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DECHEIA_ENABLE_PIPEWIRE=OFF -DECHEIA_ENABLE_ALSA=OFF
+      - name: Build
+        run: cmake --build build-tsan --parallel
+      - name: Test
+        run: setarch "$(uname -m)" -R ctest --test-dir build-tsan --output-on-failure
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+
   linux-zig:
     name: Linux Zig
     runs-on: ubuntu-24.04
@@ -162,7 +203,7 @@ jobs:
           zig build install --prefix "$RUNNER_TEMP/zig-prefix" \
             -Ddefault_renderer=false -Dpipewire=false -Dalsa=false
           for h in echeia.h echeia_renderer.h echeia_offline.h \
-            echeia_backend.h echeia_all.h; do
+            echeia_backend.h echeia_simple.h echeia_all.h; do
             test -f "$RUNNER_TEMP/zig-prefix/include/$h"
           done
           test -f "$RUNNER_TEMP/zig-prefix/lib/libecheia.a"
@@ -212,7 +253,7 @@ jobs:
           test -f "$RUNNER_TEMP/echeia-prefix/share/doc/echeia/README.md"
           test -f "$RUNNER_TEMP/echeia-prefix/share/man/man3/echeia.3"
           for h in echeia.h echeia_renderer.h echeia_offline.h \
-            echeia_backend.h echeia_all.h; do
+            echeia_backend.h echeia_simple.h echeia_all.h; do
             test -f "$RUNNER_TEMP/echeia-prefix/include/$h"
           done
       - name: CMake find_package consumer
@@ -224,6 +265,8 @@ jobs:
           find_package(echeia CONFIG REQUIRED)
           add_executable(consumer main.c)
           target_link_libraries(consumer PRIVATE echeia::echeia)
+          add_executable(core_consumer main.c)
+          target_link_libraries(core_consumer PRIVATE echeia::core)
           EOF
           cat > "$RUNNER_TEMP/cmake-consumer/main.c" <<'EOF'
           #include <echeia.h>
@@ -243,6 +286,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/echeia-prefix"
           cmake --build "$RUNNER_TEMP/cmake-consumer/build"
           "$RUNNER_TEMP/cmake-consumer/build/consumer"
+          "$RUNNER_TEMP/cmake-consumer/build/core_consumer"
       - name: Installed custom-renderer consumer (CMake package)
         run: |
           mkdir -p "$RUNNER_TEMP/custom-consumer"
@@ -281,6 +325,10 @@ jobs:
           cc "$RUNNER_TEMP/pkg-consumer.c" -o "$RUNNER_TEMP/pkg-consumer" \
             $(pkg-config --cflags --libs --static echeia)
           "$RUNNER_TEMP/pkg-consumer"
+          pkg-config --exists echeia_core
+          cc "$RUNNER_TEMP/pkg-consumer.c" -o "$RUNNER_TEMP/pkg-core-consumer" \
+            $(pkg-config --cflags --libs --static echeia_core)
+          "$RUNNER_TEMP/pkg-core-consumer"
           cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
             examples/custom_renderer.c -o "$RUNNER_TEMP/pkg-custom-consumer" \
             $(pkg-config --cflags --libs --static echeia)
@@ -292,6 +340,7 @@ jobs:
           #include <echeia.h>
           #include <echeia_offline.h>
           #include <echeia_backend.h>
+          #include <echeia_simple.h>
           #include <echeia_all.h>
           int main() {
               ech_config cfg = ech_config_default();

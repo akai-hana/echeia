@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MPL-2.0
+prefix=@ECHEIA_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@ECHEIA_PC_LIBDIR@
+includedir=@ECHEIA_PC_INCLUDEDIR@
+
+Name: echeia_core
+Description: Low-latency Echeia transport without realtime backends
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lecheia_core
+Libs.private: @ECHEIA_CORE_PC_LIBS_PRIVATE@
+Cflags: -I${includedir} @ECHEIA_CORE_PC_CFLAGS@

@@ -5,6 +5,7 @@ const warning_flags = [_][]const u8{ "-std=c11", "-Wall", "-Wextra", "-Wpedantic
 const warning_flags_pic = warning_flags ++ [_][]const u8{"-fPIC"};
 const base_sources = &.{
     "src/echeia.c",
+    "src/echeia_simple.c",
     "src/echeia_offline.c",
     "src/echeia_alsa.c",
     "src/echeia_pipewire.c",
@@ -27,6 +28,10 @@ fn headerVersionNumber(comptime header: []const u8, comptime define: []const u8)
         @compileError("invalid " ++ define ++ " in include/echeia.h");
 }
 
+const version_major = headerVersionNumber(
+    @embedFile("include/echeia.h"),
+    "#define ECH_VERSION_MAJOR",
+);
 const version = blk: {
     const header = @embedFile("include/echeia.h");
     const major = headerVersionNumber(header, "#define ECH_VERSION_MAJOR");
@@ -48,9 +53,9 @@ fn installPackagingFiles(
     else
         "ECH_HAS_DEFAULT_RENDERER=0";
     const cflags_extra = if (default_renderer)
-        ""
+        " -DECH_STATIC=1"
     else
-        " -DECH_HAS_DEFAULT_RENDERER=0";
+        " -DECH_STATIC=1 -DECH_HAS_DEFAULT_RENDERER=0";
 
     var requires_private: []const u8 = "";
     var libs_private: []const u8 = "";
@@ -149,7 +154,7 @@ fn installPackagingFiles(
         \\set(PACKAGE_VERSION "{s}")
         \\if(PACKAGE_FIND_VERSION VERSION_GREATER PACKAGE_VERSION)
         \\  set(PACKAGE_VERSION_COMPATIBLE FALSE)
-        \\elseif(NOT PACKAGE_FIND_VERSION_MAJOR EQUAL 3)
+        \\elseif(NOT PACKAGE_FIND_VERSION_MAJOR EQUAL {d})
         \\  set(PACKAGE_VERSION_COMPATIBLE FALSE)
         \\else()
         \\  set(PACKAGE_VERSION_COMPATIBLE TRUE)
@@ -158,7 +163,7 @@ fn installPackagingFiles(
         \\  endif()
         \\endif()
         \\
-    , .{version});
+    , .{ version, version_major });
 
     const install_pc = b.addInstallFile(files.add("echeia.pc", pc_content), "lib/pkgconfig/echeia.pc");
     const install_config = b.addInstallFile(
@@ -199,6 +204,7 @@ fn addBuildMacros(
     module: *std.Build.Module,
     default_renderer: bool,
 ) void {
+    module.addCMacro("ECH_STATIC", "1");
     module.addCMacro("ECH_HAS_DEFAULT_RENDERER", if (default_renderer) "1" else "0");
 }
 
@@ -295,6 +301,7 @@ pub fn build(b: *std.Build) void {
         &.{"-DECH_HAS_DEFAULT_RENDERER=1"}
     else
         &.{"-DECH_HAS_DEFAULT_RENDERER=0"};
+    translate_c.addCFlags(&.{"-DECH_STATIC=1"});
     translate_c.addCFlags(default_renderer_flag);
     const c_mod = translate_c.addModule("echeia_c");
 
@@ -330,6 +337,7 @@ pub fn build(b: *std.Build) void {
     lib.installHeader(b.path("include/echeia_renderer.h"), "echeia_renderer.h");
     lib.installHeader(b.path("include/echeia_offline.h"), "echeia_offline.h");
     lib.installHeader(b.path("include/echeia_backend.h"), "echeia_backend.h");
+    lib.installHeader(b.path("include/echeia_simple.h"), "echeia_simple.h");
     lib.installHeader(b.path("include/echeia_all.h"), "echeia_all.h");
     b.installFile("man/echeia.3", "share/man/man3/echeia.3");
     b.installFile("README.md", "share/doc/echeia/README.md");
