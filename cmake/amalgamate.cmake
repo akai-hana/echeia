@@ -28,6 +28,9 @@ file(WRITE "${OUTPUT_DIR}/echeia.h" "${_header}")
 set(_source "/* SPDX-License-Identifier: MPL-2.0 */\n")
 string(APPEND _source
     "/* Amalgamated Echeia implementation. Generated; do not edit. */\n"
+    "#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)\n"
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#endif\n"
     "#include \"echeia.h\"\n\n")
 foreach(_name
         src/echeia_internal.h
